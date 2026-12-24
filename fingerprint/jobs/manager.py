@@ -284,6 +284,7 @@ class JobManager:
     def list(self, status: str | None = None, job_type: str | None = None, limit: int | None = None) -> list[Job]:
         self._read_other_processes()
         with self._lock:
+            self._trim_history()
             jobs = list(self._jobs.values())
         if status:
             wanted = set(status.split(","))
@@ -369,12 +370,15 @@ class JobManager:
         now = time.time()
         if not force and now - self._last_persist.get(job.id, 0.0) < 2.0:
             return
-        self._last_persist[job.id] = now
-        record = {**job.to_dict(), "resume": job.resume, "worker": job.worker, "attempts": job.attempts}
-        try:
-            write_atomic(path, json.dumps(record, ensure_ascii=False, default=str))
-        except OSError as exc:
-            logger.warning("Could not persist job %s: %s", job.id, exc)
+        with self._lock:
+            if job.id not in self._jobs:
+                return  # deleted in the meantime, and writing it would bring it back
+            self._last_persist[job.id] = now
+            record = {**job.to_dict(), "resume": job.resume, "worker": job.worker, "attempts": job.attempts}
+            try:
+                write_atomic(path, json.dumps(record, ensure_ascii=False, default=str))
+            except OSError as exc:
+                logger.warning("Could not persist job %s: %s", job.id, exc)
 
     def _delete_file(self, job_id: str) -> None:
         path = self._file_for(job_id)
@@ -410,6 +414,7 @@ class JobManager:
             job = self._read_file(name)
             if job is None:
                 continue
+            self._jobs[job.id] = job
             if job.status in (PENDING, RUNNING) or (job.status == INTERRUPTED and job.resume):
                 if job.worker not in dead and job.worker not in alive:
                     lock = ProcessLock(self._lock_path(job.worker))
@@ -427,7 +432,6 @@ class JobManager:
                     job.worker = self.worker_id
                     self._unfinished.append(job)
                     self._persist(job, force=True)
-            self._jobs[job.id] = job
             loaded += 1
         for held in dead.values():
             if held is not None:

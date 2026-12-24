@@ -31,6 +31,7 @@ More clips are found in noise, on phone lines and in long calls, and libraries s
 - Searches found nothing while a batch of fingerprints was being written, which could take many seconds.
 - Tracks that were lost when the process was killed are indexed again on the next start. Before, they were dropped.
 - Jobs that were running or waiting when the server stopped are continued.
+- A job that was deleted right after it finished came back after a restart.
 - Files that were in the library already lost the tags they were added with the second time.
 - Hold music was reported several times for the same place.
 - A video file that was really a playlist could make ffmpeg open other files on the server.

@@ -229,6 +229,7 @@ def test_job_lifecycle_and_persistence(tmp_path):
     (persist / "garbage.json").write_text("{not json")
     reloaded = JobManager(persist_dir=str(persist))
     assert reloaded.get("stale123").status == INTERRUPTED and "stopped before" in reloaded.get("stale123").error
+    assert json.loads((persist / "stale123.json").read_text(encoding="utf-8"))["status"] == INTERRUPTED  # other processes read the file
     assert [j.id for j in reloaded.take_unfinished()] == ["stale123"] and reloaded.take_unfinished() == []
     reloaded.shutdown()
 
@@ -294,6 +295,27 @@ def test_attempts_only_count_crashes(tmp_path):
     done = _wait(again.submit("directory", "/calls", lambda j: {"ok": True}, resume=left.resume, again=left))
     assert done.id == job.id and done.status == COMPLETED and done.created_at == job.created_at
     again.shutdown(wait=True)
+
+
+def test_a_deleted_job_stays_deleted(tmp_path, monkeypatch):
+    """A job counts as finished a moment before its last record is written. Deleting it in that moment has to work."""
+    manager = JobManager(persist_dir=str(tmp_path))
+    finished, deleted = threading.Event(), threading.Event()
+    persist = manager._persist
+
+    def slow_persist(job, force):
+        if job.is_terminal:
+            finished.set()
+            deleted.wait(5)
+        persist(job, force)
+
+    monkeypatch.setattr(manager, "_persist", slow_persist)
+    job = manager.submit("upload", "x", lambda j: None)
+    assert finished.wait(5)
+    manager.remove(job.id)
+    deleted.set()
+    manager.shutdown(wait=True)
+    assert not (tmp_path / f"{job.id}.json").exists()
 
 
 def test_job_cancellation_running_and_pending():
