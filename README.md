@@ -7,7 +7,10 @@
 AudioFP is a self-hosted audio fingerprinting service. Give it a few seconds of audio and it tells you which track the clip came from and where in that track it sits. Index a jingle, a compliance disclaimer or a piece of hold music and it finds every place that audio turns up across your recordings, with timestamps.
 
 <p align="center">
-  <img src="assets/Header.png" alt="AudioFP: audio goes in, landmarks and hashes are indexed, every occurrence comes back with timestamps" width="800" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/Header-dark.png">
+    <img src="assets/Header.png" alt="AudioFP. Identify a clip from three seconds of audio, or find a recurring sound across thousands of calls." width="100%">
+  </picture>
 </p>
 
 It works on the sound itself. There is no speech recognition involved and nothing leaves your machine, so it is just as happy with music as with IVR prompts, hold music, ads or anything else that was recorded once and played many times. The engine is the landmark ("Shazam") algorithm on numpy and scipy, with fingerprints stored in SQLite or PostgreSQL. You get a REST API, a command line and a small web UI.
@@ -88,7 +91,10 @@ curl -F "audio=@call.wav" -F mode=occurrences http://localhost:5000/api/v1/searc
 ## How it works
 
 <p align="center">
-  <img src="assets/Architecture.png" alt="Indexing and searching share one pipeline: files are decoded, reduced to peaks and hashed, and the fingerprint store sits between the index and search flows" width="800" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/Architecture-dark.png">
+    <img src="assets/Architecture.png" alt="AudioFP architecture: files are decoded, reduced to peaks and hashed into the fingerprint store, and a search runs the same steps and looks its hashes up in it." width="900">
+  </picture>
 </p>
 
 Audio is decoded in chunks to 11.025 kHz mono and turned into a spectrogram, which is then reduced to its most prominent peaks. Pairs of nearby peaks become 36-bit hashes, stored in an inverted index together with the frame they occur at. A query goes through the same steps. Every hash the query shares with a track votes for a time offset between the two, and a real match shows up as a sharp spike in that vote histogram, while coincidences only add noise. The height of the spike (distinct aligned hashes), how sharp it is compared with the background (`peak_ratio`) and how much of the matched region it explains (`confidence`) are all reported. The details, including the parameters and the maths, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -195,3 +201,5 @@ Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIB
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE).
+
+There is a longer write-up of this project on [my portfolio](https://inboxpraveen.github.io/projects/project-7.html).

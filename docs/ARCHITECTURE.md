@@ -6,7 +6,12 @@ The package you import is `fingerprint`. The distribution and the CLI are called
 
 ## Overview
 
-![Indexing and searching share one pipeline around the fingerprint store](../assets/Architecture.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/Architecture-dark.png">
+    <img src="../assets/Architecture.png" alt="AudioFP architecture: files are decoded, reduced to peaks and hashed into the fingerprint store, and a search runs the same steps and looks its hashes up in it." width="900">
+  </picture>
+</p>
 
 ### Components
 
