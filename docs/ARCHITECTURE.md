@@ -46,6 +46,8 @@ Two limits keep strange input from using up memory. Hashes that occur more than 
 
 `storage/base.py` defines what a database has to do. There are three.
 
+A library remembers the settings its fingerprints were made with, in the form of a signature. Opening it with others is refused, because nothing would match any more.
+
 ### SQLite
 
 `sqlite_store.py` is the default. The table of fingerprints is sorted by hash and has no other index, which makes it small and lookups quick. Rows written one track at a time would touch the whole file every time. So they are collected in memory, sorted, and written together. Until then, searches look in both places. If the process is killed, the tracks that weren't written yet are found on the next start and indexed again. A lock file sees to it that only one process at a time collects rows. Others write theirs directly.
@@ -57,8 +59,6 @@ Two limits keep strange input from using up memory. Hashes that occur more than 
 ### Memory
 
 `memory_store.py` is for tests and experiments.
-
-A library remembers the settings its fingerprints were made with, in the form of a signature. Opening it with others is refused, because nothing would match any more.
 
 ## Server
 

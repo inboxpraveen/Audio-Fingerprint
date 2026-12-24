@@ -132,6 +132,10 @@ def test_demo_scan_and_reindex(cli_env, capsys, tmp_path, monkeypatch):
     for name, pattern, start in expected:
         assert any(f == name and p == pattern and abs(s - start) < 0.6 for f, p, s in found), (name, pattern, start)
 
+    assert main(["scan", calls, "--expect", "compliance disclaimer", "--tag", "Demo", "--json", *cli_env]) == EXIT_ERROR
+    absent = [os.path.basename(a["file"]) for a in json.loads(capsys.readouterr().out)["absent"]]
+    assert absent == ["Call 1043 (no disclaimer).wav", "Call 1045 (outbound).wav"]
+
     # A typing mistake must not look like a report in which every call is missing something.
     assert main(["scan", calls, "--tag", "other", *cli_env]) == EXIT_USAGE
     assert "no track in the library has the tag 'other'" in capsys.readouterr().err

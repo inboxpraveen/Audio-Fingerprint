@@ -35,7 +35,7 @@ For comparison, version 2.0 found 87% of clean generated clips of 3 seconds, 37%
 
 The benchmark also searches for clips that aren't in the library, by the same voices. About one search in a hundred reports a match anyway, at a score of 12 or a little more. They come from short stretches that really are the same, such as a word a synthetic voice always says in the same way.
 
-More audio means more chances for that. In a library of 40 hours, with the default `min_score` of 12:
+More audio means more chances for that. This is how often it happens in a library of 40 hours, with three values for `min_score`. The default is 12.
 
 | Clips that are not in the library | min_score 12 | 14 | 18 |
 |---|---|---|---|
@@ -46,7 +46,7 @@ More audio means more chances for that. In a library of 40 hours, with the defau
 | Music, 5 s | 1.7% | 1.7% | 0% |
 | Music, 20 s | 5% | 1.7% | 0% |
 
-The clips that are in this library are still found: 88% of speech clips of 3 seconds, 96% at 5 seconds, all at 20 seconds, and all of the music.
+With a `min_score` of 12, the clips that are in this library are found as often as this: 88% of speech clips of 3 seconds, 96% at 5 seconds, all at 20 seconds, and all of the music.
 
 So 12 is right for a set of prompts or a small library. For tens of hours and more, 14 is a better start, and 18 if a wrong match costs you more than a missed one.
 

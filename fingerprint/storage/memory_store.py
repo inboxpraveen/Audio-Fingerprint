@@ -95,7 +95,7 @@ class MemoryStore(StorageBackend):
         if source_type:
             items = [r for r in items if r.source_type == source_type]
         if tag:
-            t = tag.lower()
+            t = tag.strip().lower()
             items = [r for r in items if t in r.tags]
         items.sort(
             key=lambda r: (getattr(r, sort_field) or 0) if sort_field in ("indexed_at", "duration", "num_hashes") else str(getattr(r, sort_field)).lower(),

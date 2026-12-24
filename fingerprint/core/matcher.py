@@ -161,6 +161,8 @@ class MatchOptions:
             raise MatchingError(f"mode must be one of {MODES}", code="validation_error", http_status=400)
         if not (math.isfinite(float(opts.min_score)) and math.isfinite(float(opts.min_confidence))):
             raise MatchingError("thresholds must be finite numbers", code="validation_error", http_status=400)
+        if opts.tag is not None:
+            opts.tag = opts.tag.strip().lower() or None  # the way tags are stored
         opts.top_k = max(1, min(int(opts.top_k), settings.max_top_k))
         opts.min_score = max(1.0, float(opts.min_score))
         opts.min_confidence = min(1.0, max(0.0, float(opts.min_confidence)))

@@ -17,7 +17,7 @@ def test_index_search_and_reopen(tmp_path, audio_dir, monkeypatch):
         assert library.index(audio_dir).duplicates >= 1
 
     with Library(tmp_path / "library") as library:
-        result = library.search(audio_dir / "clip_second_song_at_12s.wav", tag="music")
+        result = library.search(audio_dir / "clip_second_song_at_12s.wav", tag=" Music")  # tags have no case
         best = result["matches"][0]
         assert best["title"] == "Second Song" and best["track_offset_sec"] == pytest.approx(12.0, abs=0.1)
         assert [t.title for t in library.tracks(tag="music")] == ["Second Song"]

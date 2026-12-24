@@ -68,7 +68,7 @@ Query: clip.wav  5.0s, 58 peaks, 525 hashes  (36.1 ms)
 Check a whole folder of calls for the prompts, and list the calls that lack the disclaimer:
 
 ```console
-$ audiofp scan demo/calls --expect "Compliance disclaimer" --out report.csv
+$ audiofp scan demo/calls --expect "Compliance disclaimer"
 Call 1041 (billing question).wav  0:01-0:05  Brand jingle  (strong, score 40)
 Call 1041 (billing question).wav  0:20-0:25  Compliance disclaimer  (strong, score 45)
 Call 1041 (billing question).wav  0:57-1:01  Survey invitation  (strong, score 36)
@@ -84,7 +84,7 @@ Call 1042 (long hold).wav  0:14-0:26  Hold music  (strong, score 104)
   missing in Call 1045 (outbound).wav: Compliance disclaimer
 ```
 
-The exit code is 1 when a prompt is missing and 2 when the command itself was wrong, so this fits into a nightly job. For your own files, replace the two folders.
+`--out report.csv` writes the list to a table instead. The exit code is 1 when a prompt is missing and 2 when the command itself was wrong, so this fits into a nightly job. For your own files, replace the two folders.
 
 ## The web page
 

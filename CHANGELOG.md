@@ -41,7 +41,7 @@ More clips are found in noise, on phone lines and in long calls, and libraries s
 - The Docker image contains the PostgreSQL driver.
 
 ### Performance
-- A search takes longer: 32 instead of 21 ms for a 5 second clip in 8 hours of audio. It analyses the clip twice and looks up more. `AUDIOFP_QUERY_SHIFTS=1` undoes most of that.
+- A search takes longer: 32 instead of 21 ms for a 5 second clip in 8 hours of audio, and 380 instead of 230 ms for a call of 100 seconds. With six searches at a time it is 42 a second instead of 58. The clip is analysed twice and more is looked up. `AUDIOFP_QUERY_SHIFTS=1` undoes most of that, and finds fewer clips in loud noise.
 - In a library of 400 hours a search takes 83 ms, and 120 ms while an import is being written.
 - The database is about a fifth larger.
 
