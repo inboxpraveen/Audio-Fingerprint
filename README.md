@@ -1,205 +1,204 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/Header-dark.gif">
+    <img src="assets/Header.gif" alt="AudioFP. Identify a clip from three seconds of audio, or find a recurring sound across thousands of calls." width="100%">
+  </picture>
+</p>
+
 # AudioFP
 
 [![CI](https://github.com/inboxpraveen/Audio-Fingerprint/actions/workflows/ci.yml/badge.svg)](https://github.com/inboxpraveen/Audio-Fingerprint/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 
-AudioFP is a self-hosted audio fingerprinting service. Give it a few seconds of audio and it tells you which track the clip came from and where in that track it sits. Index a jingle, a compliance disclaimer or a piece of hold music and it finds every place that audio turns up across your recordings, with timestamps.
+AudioFP finds recordings inside other recordings. You index your audio once. After that you can
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/Header-dark.png">
-    <img src="assets/Header.png" alt="AudioFP. Identify a clip from three seconds of audio, or find a recurring sound across thousands of calls." width="100%">
-  </picture>
-</p>
+- give it a few seconds of sound and learn which recording it comes from, and at what time in it
+- give it a jingle, a disclaimer or a piece of hold music and get every place it was played, in every file you have
 
-It works on the sound itself. There is no speech recognition involved and nothing leaves your machine, so it is just as happy with music as with IVR prompts, hold music, ads or anything else that was recorded once and played many times. The engine is the landmark ("Shazam") algorithm on numpy and scipy, with fingerprints stored in SQLite or PostgreSQL. You get a REST API, a command line and a small web UI.
+It works on noisy phone audio, it runs on an ordinary computer without a GPU, and your audio never leaves that computer. You can use it from a web page, from the command line, over HTTP or as a Python package.
 
-## What it does
+## What people use it for
 
-- Identifies clips as short as 3 seconds, including noisy phone recordings and video files (the audio is extracted for you).
-- Finds every occurrence of a pattern. Index short patterns, search with a long recording, or the other way round, and you get start and end times in both the track and the query. This mode was built for QA on call recordings.
-- Tells you how good a match is. Every match carries `confidence`, `aligned_hashes` and `peak_ratio`, plus a strong / likely / weak label. Thresholds can be set per request, per server or in the UI, and anything under them is dropped rather than reported as a match.
-- Streams audio through the pipeline, so an hour-long recording takes a few tens of MB of memory.
-- Covers the operational side: typed configuration from environment variables, API key auth, a folder allow-list, JSON errors with request ids, JSON logs, background jobs with progress and cancellation, duplicate detection, an OpenAPI spec, a Docker image and CI on Linux, Windows and macOS.
-- Reads WAV, FLAC, OGG/Opus, MP3 and AIFF directly through libsndfile. With ffmpeg installed it also reads M4A, AAC, WMA and the usual video containers.
-- Installs without a compiler. It is pure Python on numpy, scipy and soundfile; no librosa, no numba.
+| You have | You want to know |
+|---|---|
+| Call centre recordings | Which calls are missing the compliance disclaimer, and how long callers listened to hold music |
+| Radio, TV or podcast archives | When an advert or a theme was played, and how often |
+| A music or sound effects collection | Which track a clip is from |
+| Years of recordings on a shared drive | Which files contain the same material |
 
-<p align="center">
-  <img src="assets/Audio-Search-Light.png" alt="Search results with match timelines" width="800" />
-</p>
+It compares recordings, not words. A prompt that is played from a file is found every time. The same sentence spoken by two people is two different sounds, and so is a cover version of a song or a track that was sped up. Searching for spoken words is on the [roadmap](docs/ROADMAP.md).
 
-## Quick start
+## Install
+
+You need Python 3.10 or newer.
 
 ```bash
 git clone https://github.com/inboxpraveen/Audio-Fingerprint.git
 cd Audio-Fingerprint
-python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e .                                   # or: pip install -r requirements.txt
-
-audiofp doctor                                     # checks Python, libsndfile, ffmpeg, storage
-audiofp serve                                      # UI + API at http://localhost:5000
+pip install .
+audiofp doctor
 ```
 
-ffmpeg is optional but worth having (`winget install Gyan.FFmpeg`, `brew install ffmpeg`, `apt install ffmpeg`). Without it you can't decode video files or M4A/AAC/WMA. Everything else works.
+`doctor` checks the installation and tells you what is missing. WAV, FLAC, MP3, OGG and AIFF work right away. For M4A, AAC, WMA and video files, install ffmpeg as well (`winget install Gyan.FFmpeg`, `brew install ffmpeg` or `apt install ffmpeg`).
 
-Index a folder and search from the terminal:
+If you prefer Docker, go to [Run it on a server](#run-it-on-a-server).
+
+## Try it in a minute
+
+`audiofp demo` writes a set of made-up phone calls to play with, along with the prompts that were played in some of them.
+
+```console
+$ audiofp demo demo
+$ audiofp index demo/patterns
+Indexing 4 file(s) with 4 worker(s) into sqlite storage ...
+Done in 0.1s: 4 indexed, 0 duplicate(s) skipped, 0 failed.
+```
+
+Find out what a clip is:
+
+```console
+$ audiofp search demo/clip.wav
+Query: clip.wav  5.0s, 58 peaks, 525 hashes  (36.1 ms)
+
+1. Hold music  [strong]  score 47, confidence 100%
+   the clip is at 0:03-0:08 in the track (strong, score 47)
+```
+
+Check a whole folder of calls for the prompts, and list the calls that lack the disclaimer:
+
+```console
+$ audiofp scan demo/calls --expect "Compliance disclaimer" --out report.csv
+Call 1041 (billing question).wav  0:01-0:05  Brand jingle  (strong, score 40)
+Call 1041 (billing question).wav  0:20-0:25  Compliance disclaimer  (strong, score 45)
+Call 1041 (billing question).wav  0:57-1:01  Survey invitation  (strong, score 36)
+Call 1042 (long hold).wav  0:01-0:05  Brand jingle  (strong, score 40)
+Call 1042 (long hold).wav  0:14-0:26  Hold music  (strong, score 104)
+...
+6 file(s), 16 occurrence(s)
+  Brand jingle: in 4 of 6
+  Compliance disclaimer: in 4 of 6
+  Hold music: in 2 of 6
+  Survey invitation: in 2 of 6
+  missing in Call 1043 (no disclaimer).wav: Compliance disclaimer
+  missing in Call 1045 (outbound).wav: Compliance disclaimer
+```
+
+The exit code is 1 when something is missing, so this fits into a nightly job. For your own files, replace the two folders.
+
+## The web page
 
 ```bash
-audiofp index ./my-recordings --tags "campaign-a"   # progress bar, duplicates skipped, errors listed
-audiofp search clip.wav                              # which track is this?
-audiofp search call-2026-09-17.wav --mode occurrences   # which known patterns occur in this call, and where?
-audiofp stats
+audiofp serve
 ```
 
-Or open the web UI, drop a file in (or record from the microphone), pick a search mode and play any match from the exact spot it was found.
+Open <http://127.0.0.1:5000>. Drop a file on the page or record with the microphone, listen to a match from the second it starts, and manage the library.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/Audio-Library-Dark.png">
-    <img src="assets/Audio-Library-Light.png" alt="The library page with uploads, folder indexing and tracks" width="800" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/Demo-dark.gif">
+    <img src="assets/Demo.gif" alt="Searching a phone call for every known prompt. The result is a timeline with three stretches of hold music, the disclaimer and the jingle." width="90%">
   </picture>
 </p>
 
-## The two search modes
+## From your own programs
 
-| Mode | What you get | Typical use |
-|---|---|---|
-| `identify` | The best match per track: which track the clip is from and where it sits in it | music recognition, deduplication, tracing where a snippet came from |
-| `occurrences` | Every place the query and a track share audio, with start and end times | QA on call recordings: did the disclaimer play, how many times did the hold music loop, which ad ran when |
-
-Offsets are signed. A positive offset means the query clip starts somewhere inside the track (`track_offset_sec`). A negative one means the track's content was found inside the query, at `query_offset_sec`. The second case is the usual one for QA: index short patterns, then search with whole recordings.
+Over HTTP:
 
 ```bash
-curl -F "audio=@call.wav" -F mode=occurrences http://localhost:5000/api/v1/search
+# add a recording to the library
+curl -F file=@prompt.wav -F tags=prompt http://127.0.0.1:5000/api/v1/tracks
+
+# find every known prompt in a call
+curl -F file=@call.wav -F mode=occurrences -F tag=prompt http://127.0.0.1:5000/api/v1/search
 ```
 
-```json
-{
-  "found": true,
-  "matches": [{
-    "title": "Compliance disclaimer v3", "quality": "strong",
-    "confidence": 0.81, "aligned_hashes": 351, "peak_ratio": 132.3,
-    "occurrences": [
-      {"query_offset_sec": 30.0, "query_start_sec": 30.0, "query_end_sec": 33.8, "aligned_hashes": 351, "quality": "strong"},
-      {"query_offset_sec": 53.96, "query_start_sec": 54.5, "query_end_sec": 57.8, "aligned_hashes": 200, "quality": "strong"}
-    ]
-  }]
-}
+<http://127.0.0.1:5000/docs> lists every endpoint, and you can try them there. The [API guide](docs/API.md) explains the responses.
+
+In Python, without a server:
+
+```python
+from fingerprint import Library
+
+with Library("my-library") as library:
+    library.index("prompts/")
+    for match in library.search("call.wav", mode="occurrences")["matches"]:
+        for place in match["occurrences"]:
+            print(match["title"], "at", place["query_start_sec"], "seconds")
 ```
+
+[Using AudioFP from Python](docs/PYTHON.md) has more, including recipes for checking calls.
+
+## How well it works
+
+This is how often a short clip was found at the right place in a library of less than an hour, after it had been damaged in different ways:
+
+| The clip | 3 seconds | 5 seconds |
+|---|---|---|
+| Clean | >99% | 100% |
+| Noise, 10 dB below the speech | 99% | 100% |
+| Noise, 5 dB below | 99% | 100% |
+| Noise as loud as the speech | 84% | 99% |
+| Phone line | 99% | 100% |
+| Phone line with noise | 94% | 100% |
+| One loud click | 100% | 100% |
+| MP3 at 32 kbit/s | 100% | 100% |
+| Opus at 12 kbit/s | 99% | 100% |
+
+Each number stands for 240 searches with generated speech and music and with synthetic voices. Your recordings will differ, and `python benchmarks/accuracy.py --corpus my-recordings` tells you by how much. About one search in a hundred for something that isn't in the library reports a weak match anyway. That gets more likely in big libraries, and there is [a setting for it](docs/ACCURACY.md#false-alarms).
+
+The speed on a laptop (Intel i7-14650HX, SQLite):
+
+| | |
+|---|---|
+| Index 8 hours of audio | 22 seconds, with 310 MB of memory |
+| Search with a 5 second clip in those 8 hours | 32 ms |
+| The same in 400 hours | 83 ms |
+| Find every prompt in a 100 second call | 380 ms |
+| Database size | 5 MB per hour of audio |
+
+[Accuracy](docs/ACCURACY.md) and [Performance](docs/PERFORMANCE.md) explain how this was measured, what goes wrong and which settings to change.
 
 ## How it works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/Architecture-dark.png">
-    <img src="assets/Architecture.png" alt="AudioFP architecture: files are decoded, reduced to peaks and hashed into the fingerprint store, and a search runs the same steps and looks its hashes up in it." width="900">
+    <img src="assets/Architecture.png" alt="Indexing decodes a file, finds the peaks in its spectrogram and stores pairs of peaks as hashes. Searching does the same with the clip, looks the hashes up and scores the time offsets on which they agree." width="85%">
   </picture>
 </p>
 
-Audio is decoded in chunks to 11.025 kHz mono and turned into a spectrogram, which is then reduced to its most prominent peaks. Pairs of nearby peaks become 36-bit hashes, stored in an inverted index together with the frame they occur at. A query goes through the same steps. Every hash the query shares with a track votes for a time offset between the two, and a real match shows up as a sharp spike in that vote histogram, while coincidences only add noise. The height of the spike (distinct aligned hashes), how sharp it is compared with the background (`peak_ratio`) and how much of the matched region it explains (`confidence`) are all reported. The details, including the parameters and the maths, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+AudioFP looks for the loudest points in the spectrogram of a recording and stores pairs of them as hashes, each with its time. A clip from that recording produces many of the same hashes, all shifted by the same amount of time. Noise adds and removes some points but doesn't move the others, which is why this survives a bad phone line. The method is the one that Avery Wang described for Shazam in 2003. [Architecture](docs/ARCHITECTURE.md) goes through it step by step.
+
+## Run it on a server
+
+```bash
+export AUDIOFP_API_KEY=$(openssl rand -hex 32)
+export AUDIOFP_RECORDINGS=/srv/recordings        # the server can index this folder, read-only
+docker compose -f docker/docker-compose.yml up --build -d
+```
+
+The server doesn't start on a network address without a key. A second key, `AUDIOFP_SEARCH_KEY`, can search but not change anything. [Deployment](docs/DEPLOYMENT.md) covers HTTPS, systemd, backups, PostgreSQL and upgrades.
 
 ## Documentation
 
-| Document | Covers |
+| | |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, the algorithm, storage layout, jobs |
-| [docs/API.md](docs/API.md) | every endpoint with examples (interactive version at `/docs`) |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | all `AUDIOFP_*` settings, profiles, derived paths |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | production checklist, Docker, PostgreSQL, nginx, systemd, upgrading from 1.x |
-| [docs/TUNING.md](docs/TUNING.md) | scores, thresholds, fingerprint parameters, how to calibrate |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | memory and throughput, sizing |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | symptoms, causes and fixes, error codes |
-| [docs/EXTENDING.md](docs/EXTENDING.md) | using AudioFP as a library, QA recipes, adding backends, endpoints and jobs |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | what comes next (keyword search on audio, agent evaluation) |
-| [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | |
+| [API](docs/API.md) | Endpoints, responses and errors |
+| [Python](docs/PYTHON.md) | Using the package directly, recipes |
+| [Configuration](docs/CONFIGURATION.md) | Every setting |
+| [Deployment](docs/DEPLOYMENT.md) | Servers, Docker, security, backups, upgrading |
+| [Accuracy](docs/ACCURACY.md) | Measurements, what a score means, tuning |
+| [Performance](docs/PERFORMANCE.md) | Measurements, sizing, limits |
+| [Architecture](docs/ARCHITECTURE.md) | How the pieces fit together, extending them |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | When something doesn't work |
 
-## CLI
+Changes are listed in the [changelog](CHANGELOG.md). If you come from version 2, read the notes on [upgrading](docs/DEPLOYMENT.md#upgrading) first, because the library has to be indexed again.
 
-```
-audiofp serve      [--host] [--port] [--profile development|production] [--server flask|waitress]
-audiofp index      PATH... [--no-recursive] [--workers N] [--tags a,b] [--json]
-audiofp search     CLIP [--mode identify|occurrences] [--top-k N] [--min-confidence X] [--min-peak-ratio X] [--json]
-audiofp tracks     list [--q text] | show ID | delete ID... [--yes]
-audiofp stats      [--full]
-audiofp doctor
-audiofp config     [--describe]
-audiofp db         check | reset --yes | vacuum
-```
+## Contributing
 
-All commands accept `--profile`, `--data-dir`, `--storage`, `--sqlite-path` and `--log-level`. `python -m fingerprint ...` works too, and so does the old `python run.py`.
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) tells you how to set up and test. Please report security problems as described in [SECURITY.md](SECURITY.md).
 
-## REST API
+## License
 
-The UI only talks to the public API, so anything you can do there you can do with curl under `/api/v1`: search, upload, folder indexing, jobs, track metadata (title, artist, tags, custom fields), audio streaming with Range support, stats and runtime settings. Errors are JSON with `error`, `code`, `status`, `details` and `request_id`. The same id is in the `X-Request-ID` header and in the server log line. Set `AUDIOFP_API_KEY` to require a key, sent as `X-API-Key` or `Authorization: Bearer`.
-
-```bash
-curl -F "audio=@track.mp3" -F "tags=ads,q3" http://localhost:5000/api/v1/tracks     # 202 + job
-curl http://localhost:5000/api/v1/jobs/<job_id>
-curl "http://localhost:5000/api/v1/tracks?q=disclaimer&sort=duration&order=desc"
-```
-
-The full reference is [docs/API.md](docs/API.md), or open `/docs` on a running server.
-
-## Configuration
-
-Everything is an environment variable with an `AUDIOFP_` prefix, or a line in a `.env` file (see [.env.example](.env.example)):
-
-```bash
-AUDIOFP_PROFILE=production AUDIOFP_API_KEY=s3cret AUDIOFP_INDEX_ROOTS=/srv/calls audiofp serve
-```
-
-The fingerprint parameters are stamped into the database. If you change them, AudioFP refuses to open the old database, because the stored fingerprints would no longer line up with freshly computed ones. `audiofp db reset` wipes it and stamps the new parameters so you can re-index. The full list is in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
-
-## Deployment
-
-```bash
-docker build -t audiofp -f docker/Dockerfile .
-docker run -p 5000:5000 -v audiofp-data:/data -e AUDIOFP_API_KEY=s3cret audiofp
-```
-
-Or with compose: `AUDIOFP_API_KEY=s3cret docker compose -f docker/docker-compose.yml up --build`. Add `--profile postgres` to run PostgreSQL next to it. The key is required, and the port is only published on 127.0.0.1 unless you set `AUDIOFP_BIND=0.0.0.0`.
-
-The image bundles ffmpeg, runs waitress as a non-root user and has a health check. The production checklist, reverse proxy and systemd examples, PostgreSQL setup and the notes on upgrading from 1.x are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-
-## Project layout
-
-```
-fingerprint/
-  config.py        typed settings from env (+ fingerprint signature)
-  formats.py       supported formats (the only place extensions are listed)
-  core/            decoder (streaming), fingerprinter (chunked STFT + peaks), hash_generator, matcher
-  storage/         StorageBackend contract; memory, sqlite, postgres backends
-  indexing/        folder scanner, Indexer (dedupe, error isolation, cancellation), progress
-  jobs/            JobManager (bounded pool, persistence, cancel, history)
-  api/             Flask app factory, Runtime, routes/, auth, errors, OpenAPI
-  cli.py           the `audiofp` command
-  static/          web UI (vanilla HTML/CSS/JS, no build step) + /docs page
-tests/             pytest suite (synthetic audio, no binary fixtures); `-m slow` for the scale test
-docs/              guides; docker/ image + compose; .github/ CI + templates
-```
-
-## Development
-
-```bash
-pip install -e ".[dev]"
-pytest -q                 # the whole suite runs in about ten seconds
-pytest -q -m slow         # 30-minute-file memory and scale test
-ruff check . && ruff format --check .
-```
-
-All test audio is generated on the fly, so there are no binary fixtures in the repository and the suite behaves the same on Windows, macOS and Linux. CI runs it on all three (`.github/workflows/ci.yml`) and also runs the PostgreSQL contract tests against a service container. Locally those run when `AUDIOFP_TEST_POSTGRES_DSN` is set.
-
-## Roadmap
-
-Right now AudioFP searches sound. The next step is keyword and phrase search on audio, with speech recognition running next to the fingerprint index, and on top of that the QA workflows contact centres need: scoring agents against scripted phrases, spotting silence and hold patterns, flagging calls. All of it on the same tracks, tags, jobs and UI. [docs/ROADMAP.md](docs/ROADMAP.md) has the plan and [docs/EXTENDING.md](docs/EXTENDING.md) describes the extension points that exist today.
-
-## Contributing and security
-
-Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. For security problems follow [SECURITY.md](SECURITY.md) and don't open a public issue.
-
-## Licence
-
-Apache 2.0. See [LICENSE](LICENSE).
-
-There is a longer write-up of this project on [my portfolio](https://inboxpraveen.github.io/projects/project-7.html).
+[Apache 2.0](LICENSE)

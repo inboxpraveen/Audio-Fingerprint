@@ -2,9 +2,52 @@
 
 Notable changes to AudioFP are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [SemVer](https://semver.org/).
 
+## [3.0.0] - unreleased
+
+More clips are found in noise, on phone lines and in long calls, and libraries survive a crash. The fingerprints are different ones, so **a library has to be indexed again**: stop the server and run `audiofp reindex`. It keeps ids, titles, tags and metadata. [Upgrading](docs/DEPLOYMENT.md#upgrading) lists everything to look at.
+
+### Changed in a way that can break things
+- The fingerprint algorithm is version 3. Peaks are picked relative to the loudness around them instead of the loudest sample in the file. A single loud click used to make a whole recording impossible to find.
+- Matches have a `score`, which replaces `peak_ratio`. `min_score` (12) replaces `min_aligned_hashes` and `min_peak_ratio`, in the API, the settings and the command line. The old request fields are ignored. `quality` and `confidence` are computed from the new score.
+- A server that other machines can reach needs a key, and so does the `production` profile. `AUDIOFP_ALLOW_UNAUTHENTICATED=true` turns that off.
+- A server without a key refuses requests under foreign host names and changes that come from other websites.
+- Cancelling or deleting a job that is in the wrong state answers 409 instead of 400.
+- These settings are gone: `AUDIOFP_DEBUG`, `AUDIOFP_MIN_ALIGNED_HASHES`, `AUDIOFP_MIN_PEAK_RATIO`, `AUDIOFP_MIN_AMPLITUDE`, `AUDIOFP_PEAK_NEIGHBORHOOD_SIZE`, `AUDIOFP_SQLITE_TRACK_INDEX`. So is `audiofp serve --server`, waitress is always used.
+- `docker-compose.yml` runs the container with a read-only file system.
+
+### Added
+- `audiofp scan` searches a folder of files for every known pattern, writes a CSV report and lists the files in which an expected pattern is missing.
+- `audiofp demo` writes recordings to try AudioFP with.
+- `audiofp reindex` indexes a library again from its original files.
+- `AUDIOFP_SEARCH_KEY`, a second key that can search but not change anything.
+- A `Library` class for Python programs.
+- `benchmarks/accuracy.py` measures what is found, on generated audio or your own.
+- Searches can be limited to a tag.
+- Keys can come from files (`AUDIOFP_API_KEY_FILE`).
+- Limits on searches running at once, jobs waiting and free disk space, with a `Retry-After` in the answer.
+
+### Fixed
+- A second process that opened a SQLite library deleted the tracks that the first one hadn't written yet. Running `audiofp stats` during an import was enough.
+- Searches found nothing while a batch of fingerprints was being written, which could take many seconds.
+- Tracks that were lost when the process was killed are indexed again on the next start. Before, they were dropped.
+- Jobs that were running or waiting when the server stopped are continued.
+- Hold music was reported several times for the same place.
+- A video file that was really a playlist could make ffmpeg open other files on the server.
+- Pages have a content security policy and can't be put into frames. The web page loads nothing from other servers any more, Swagger UI included.
+- `nan` as a number, NUL characters, tags that aren't text and huge page numbers led to a 500 or were accepted. They get a 400.
+- Job files are written in one step, so a crash can't leave half of one behind.
+- The Docker image contains the PostgreSQL driver.
+
+### Performance
+- A search takes longer: 32 instead of 21 ms for a 5 second clip in 8 hours of audio. It analyses the clip twice and looks up more. `AUDIOFP_QUERY_SHIFTS=1` undoes most of that.
+- In a library of 400 hours a search takes 83 ms, and 120 ms while an import is being written.
+- The database is about a fifth larger.
+
+The web page is new and works on phones, and the documentation was rewritten.
+
 ## [2.0.0] - 2026-09-17
 
-This release reworks most of the code base. Databases created by 1.x cannot be reused, because the hash layout and the STFT framing changed. Re-index your library after upgrading; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#upgrading-from-1x).
+This release reworks most of the code base. Databases created by 1.x cannot be reused, because the hash layout and the STFT framing changed. Re-index your library after upgrading; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#upgrading).
 
 ### Added
 - An `occurrences` search mode. It returns every alignment between the query and a track, with start and end spans in both, signed offsets (negative means the track's content was found inside the query), merging of jittered offsets and a per-track cap. This is the building block for pattern search on call recordings.
