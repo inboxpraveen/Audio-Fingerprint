@@ -448,7 +448,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
         if args.json:
             _print_json(data)
         else:
-            print(f"Storage:        {data['storage_type']}" + (f" ({data['db_path']})" if data.get("db_path") else ""))
+            print(f"Storage:        {data['storage_type']}" + (f" ({os.path.abspath(data['db_path'])})" if data.get("db_path") else ""))
             print(f"Tracks:         {data['total_tracks']}")
             print(f"Hashes:         {data['total_hashes']:,}")
             print(f"Audio indexed:  {_fmt_time(data['total_duration_sec'])} (h:mm:ss)")
@@ -463,6 +463,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Check the environment and print one line per check: ok, warn or FAIL."""
+    from importlib.metadata import version as installed_version
+
     from .core.decoder import ffmpeg_info
 
     problems = 0
@@ -498,7 +500,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ):
         try:
             mod = __import__(module)
-            version = getattr(mod, "__version__", "")
+            version = installed_version(label.split()[0])
             extra = ""
             if module == "soundfile":
                 extra = f", libsndfile {mod.__libsndfile_version__}"

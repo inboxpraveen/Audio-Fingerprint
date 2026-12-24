@@ -12,5 +12,5 @@ The package is organised as a pipeline::
 * :mod:`fingerprint.cli`: the ``audiofp`` command line interface
 """
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 __all__ = ["__version__"]

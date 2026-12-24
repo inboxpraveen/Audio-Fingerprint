@@ -374,6 +374,7 @@ kbd { font-family: var(--mono); font-size: 12px; border: 1px solid var(--rule); 
   .segment span { padding: 9px 6px; }
   .drop-zone { grid-template-columns: 1fr; }
   .dz-copy { padding: 24px 20px 0; }
+  .drop-zone.compact .dz-copy { flex-direction: column; align-items: flex-start; padding: 14px; }
   .dz-title { font-size: 27px; }
   .dz-art { max-width: 330px; justify-self: center; }
   .search-actions .btn-primary { flex: 1 1 100%; }

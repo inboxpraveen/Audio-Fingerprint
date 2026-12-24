@@ -407,7 +407,7 @@
         <div>
           <div class="match-title">${esc(name)}<span class="badge ${m.quality}" title="${esc(help)}">${m.quality} match</span></div>
           ${m.artist ? `<div class="match-artist">${esc(m.artist)}</div>` : ""}
-          <div class="match-explain">${where}. Score ${m.score}, ${fmt.pct(m.confidence)} of the audio agrees.</div>
+          <div class="match-explain">${where}. Score ${Math.round(m.score)}, ${fmt.pct(m.confidence)} of the audio agrees.</div>
           ${m.tags && m.tags.length ? `<div class="match-tags">${m.tags.map((t) => `<span class="badge tag">${esc(t)}</span>`).join("")}</div>` : ""}
         </div>
         <div class="match-actions">

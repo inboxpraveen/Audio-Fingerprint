@@ -94,6 +94,7 @@ def test_foreign_host_names_are_refused(make_client):
     listed = make_client(allowed_hosts=["audio.example.com"])
     assert listed.get("/api/v1/health", headers={"Host": "audio.example.com"}).status_code == 200
     assert listed.get("/api/v1/health", headers={"Host": "other.example.com"}).get_json()["code"] == "host_not_allowed"
+    assert listed.get("/api/v1/health", headers={"Host": "127.0.0.1:5000"}).status_code == 200  # a container's own health check
 
 
 def test_requests_from_other_websites_are_refused(make_client, audio_dir):

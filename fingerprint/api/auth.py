@@ -38,6 +38,7 @@ ADMIN = "admin"
 SEARCH_ONLY = "search"
 
 PUBLIC_PATHS = frozenset({"/api/v1/health", "/api/v1/openapi.json"})
+LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})  # health checks on the machine itself use these
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 # GET /api/v1/tracks/<track_id>/audio  or  .../play  (and the deprecated /songs alias)
@@ -108,7 +109,7 @@ def _is_local_name(name: str) -> bool:
 def check_host(request: Request, settings: Settings) -> None:
     name = _hostname(request.host)
     allowed = [h.lower() for h in settings.allowed_hosts]
-    if "*" in allowed or name in allowed:
+    if "*" in allowed or name in allowed or name in LOOPBACK_NAMES:
         return
     if not allowed and (settings.api_key or _is_local_name(name)):
         return

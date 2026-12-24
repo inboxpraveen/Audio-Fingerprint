@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audiofp"
-version = "2.0.0"
-description = "Self-hosted audio fingerprinting: identify clips and find audio patterns across a private library."
+version = "3.0.0"
+description = "Self-hosted audio fingerprinting: find which recording a clip comes from, and every place a sound turns up in your recordings."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ authors = [{ name = "Praveen Kumar" }]
 keywords = ["audio", "audio-fingerprinting", "shazam", "audio-search", "audio-recognition", "call-center", "contact-center", "quality-assurance", "self-hosted"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
     "Environment :: Web Environment",
     "Framework :: Flask",
     "Intended Audience :: Developers",
