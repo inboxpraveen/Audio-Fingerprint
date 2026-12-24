@@ -217,8 +217,72 @@ def test_job_lifecycle_and_persistence(tmp_path):
     (persist / "stale123.json").write_text(json.dumps(stale))
     (persist / "garbage.json").write_text("{not json")
     reloaded = JobManager(persist_dir=str(persist))
-    assert reloaded.get("stale123").status == INTERRUPTED and "restarted" in reloaded.get("stale123").error
+    assert reloaded.get("stale123").status == INTERRUPTED and "stopped before" in reloaded.get("stale123").error
+    assert [j.id for j in reloaded.take_unfinished()] == ["stale123"] and reloaded.take_unfinished() == []
     reloaded.shutdown()
+
+
+def test_queue_limit():
+    manager = JobManager(max_concurrent_jobs=1, max_queued=2)
+    release = threading.Event()
+    running = manager.submit("upload", "first", lambda job: release.wait(10) and None)
+    while running.status != RUNNING:
+        time.sleep(0.01)
+    manager.submit("upload", "second", lambda job: None)
+    manager.submit("upload", "third", lambda job: None)
+    with pytest.raises(JobError) as exc:
+        manager.submit("upload", "fourth", lambda job: None)
+    assert exc.value.code == "queue_full" and exc.value.http_status == 429
+    release.set()
+    manager.shutdown(wait=True)
+
+
+def test_two_processes_share_the_job_folder(tmp_path):
+    """Each manager stands for one server process. A live one keeps its jobs, those of a dead one are taken over."""
+    folder = str(tmp_path / "jobs")
+    release = threading.Event()
+    first = JobManager(persist_dir=folder)
+    started = threading.Event()
+    job = first.submit("directory", "/calls", lambda j: started.set() or (release.wait(10) and None), resume={"directory": "/calls"})
+    assert started.wait(5)
+
+    second = JobManager(persist_dir=folder)
+    assert second.take_unfinished() == [] and second.get(job.id).status == RUNNING
+    with pytest.raises(JobError) as exc:
+        second.cancel(job.id)
+    assert exc.value.http_status == 409
+    second.shutdown(wait=True)
+
+    first._worker_lock.release()  # what the operating system does when a process is killed
+    third = JobManager(persist_dir=folder)
+    (left,) = third.take_unfinished()
+    assert left.id == job.id and left.status == INTERRUPTED and left.resume == {"directory": "/calls"} and left.attempts == 1
+    release.set()
+    first.shutdown(wait=True)
+    third.shutdown(wait=True)
+
+
+def test_attempts_only_count_crashes(tmp_path):
+    folder = str(tmp_path / "jobs")
+    manager = JobManager(persist_dir=folder)
+    started = threading.Event()
+
+    def runner(job):
+        started.set()
+        while True:
+            job.check_cancelled()
+            time.sleep(0.01)
+
+    job = manager.submit("directory", "/calls", runner, resume={"directory": "/calls"})
+    assert started.wait(5) and job.attempts == 1
+    manager.shutdown(wait=True)
+    assert job.status == INTERRUPTED and job.attempts == 0  # a normal restart, not a crash
+
+    again = JobManager(persist_dir=folder)
+    (left,) = again.take_unfinished()
+    done = _wait(again.submit("directory", "/calls", lambda j: {"ok": True}, resume=left.resume, again=left))
+    assert done.id == job.id and done.status == COMPLETED and done.created_at == job.created_at
+    again.shutdown(wait=True)
 
 
 def test_job_cancellation_running_and_pending():
