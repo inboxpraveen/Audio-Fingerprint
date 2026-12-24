@@ -78,7 +78,7 @@ class ForbiddenError(AudioFPError):
 
 
 class ConflictError(AudioFPError):
-    """The request conflicts with existing state (e.g. duplicate track)."""
+    """The request makes no sense in the current state, such as deleting a job that is running."""
 
     code = "conflict"
     http_status = 409

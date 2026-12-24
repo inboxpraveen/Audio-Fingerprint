@@ -1,5 +1,8 @@
+from pathlib import Path
+
 import pytest
 
+from fingerprint.cli import main
 from fingerprint.config import ENV_PREFIX, Settings, describe_settings
 from fingerprint.utils.exceptions import ConfigurationError
 
@@ -90,6 +93,14 @@ def test_public_dict_redacts_secrets():
     s = Settings.load(dotenv=False, env={}, api_key="hunter2", postgres_dsn="")
     public = s.public_dict()
     assert public["api_key"] == "***" and public["postgres_dsn"] == ""
+
+
+def test_the_reference_in_the_docs_is_up_to_date(capsys):
+    """If this fails, paste the output of `audiofp config --describe` into docs/CONFIGURATION.md."""
+    main(["config", "--describe"])
+    reference = capsys.readouterr().out.strip()
+    docs = Path(__file__).parents[1] / "docs" / "CONFIGURATION.md"
+    assert reference in docs.read_text(encoding="utf-8")
 
 
 def test_describe_settings_has_docs_for_every_field():

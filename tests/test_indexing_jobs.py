@@ -14,7 +14,7 @@ from fingerprint.indexing import Indexer, find_media_files, metadata_from_filena
 from fingerprint.indexing.progress import ProgressTracker, format_eta, render_bar
 from fingerprint.jobs import CANCELLED, COMPLETED, FAILED, INTERRUPTED, RUNNING, JobCancelled, JobManager
 from fingerprint.storage import MemoryStore
-from fingerprint.utils.exceptions import JobError, NotFoundError
+from fingerprint.utils.exceptions import ConflictError, JobError, NotFoundError
 
 # ---------------------------------------------------------------------------
 # scanner
@@ -201,7 +201,7 @@ def test_job_lifecycle_and_persistence(tmp_path):
 
     assert [j.id for j in manager.list(status="failed")] == [failed.id]
     assert len(manager.list()) == 2 and len(manager.list(limit=1)) == 1
-    with pytest.raises(JobError):
+    with pytest.raises(ConflictError):
         manager.cancel(failed.id)
     manager.remove(failed.id)
     assert not (persist / f"{failed.id}.json").exists()
@@ -248,7 +248,7 @@ def test_two_processes_share_the_job_folder(tmp_path):
 
     second = JobManager(persist_dir=folder)
     assert second.take_unfinished() == [] and second.get(job.id).status == RUNNING
-    with pytest.raises(JobError) as exc:
+    with pytest.raises(ConflictError) as exc:
         second.cancel(job.id)
     assert exc.value.http_status == 409
     second.shutdown(wait=True)

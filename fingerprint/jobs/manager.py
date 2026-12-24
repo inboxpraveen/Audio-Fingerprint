@@ -28,7 +28,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..utils.exceptions import JobError, NotFoundError
+from ..utils.exceptions import ConflictError, JobError, NotFoundError
 from ..utils.files import ProcessLock, write_atomic
 from ..utils.logging import job_id_var
 
@@ -303,9 +303,9 @@ class JobManager:
     def cancel(self, job_id: str) -> Job:
         job = self.get(job_id)
         if job.is_terminal:
-            raise JobError(f"Job is already {job.status}", details={"status": job.status})
+            raise ConflictError(f"Job is already {job.status}", details={"status": job.status})
         if job.worker != self.worker_id:
-            raise JobError("Another server process runs this job, and only that one can cancel it. Try again.", http_status=409)
+            raise ConflictError("Another server process runs this job, and only that one can cancel it. Try again.")
         job.update(cancel_requested=True)
         job._cancel_event.set()
         if job.status == PENDING and job._future is not None and job._future.cancel():
@@ -317,7 +317,7 @@ class JobManager:
     def remove(self, job_id: str) -> None:
         job = self.get(job_id)
         if not job.is_terminal:
-            raise JobError("Cannot remove a job that is still running; cancel it first")
+            raise ConflictError("This job is still running. Cancel it first.")
         with self._lock:
             self._jobs.pop(job_id, None)
         self._delete_file(job_id)

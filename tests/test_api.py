@@ -186,7 +186,7 @@ def test_directory_indexing_jobs_and_bulk_delete(client, audio_dir):
     assert listing["items"][0]["job_id"] == job["job_id"] and "errors" not in listing["items"][0]
     assert client.get("/api/v1/jobs?status=bogus").status_code == 400
     assert client.get("/api/v1/jobs/nope").status_code == 404
-    assert client.post(f"/api/v1/jobs/{job['job_id']}/cancel").status_code == 400  # already finished
+    assert client.post(f"/api/v1/jobs/{job['job_id']}/cancel").status_code == 409  # already finished
 
     again = wait_for_job(client, client.post("/api/v1/index", json={"directory_path": str(audio_dir)}).get_json()["job_id"])
     assert again["skipped"] == 6 and again["succeeded"] == 0

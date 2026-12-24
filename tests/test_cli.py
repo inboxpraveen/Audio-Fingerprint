@@ -42,7 +42,7 @@ def test_config_and_doctor(cli_env, capsys):
     assert data["storage_type"] == "sqlite" and data["_fingerprint_signature"] and data["api_key"] == ""
     assert main(["config", "--describe"]) == EXIT_OK
     table = capsys.readouterr().out
-    assert "AUDIOFP_SAMPLE_RATE" in table and "| Setting |" in table
+    assert "AUDIOFP_SAMPLE_RATE" in table and "## Database" in table
     assert main(["doctor", *cli_env]) == EXIT_OK
     out = capsys.readouterr().out
     assert "[ok]" in out and "Storage" in out and "fingerprint signature" in out

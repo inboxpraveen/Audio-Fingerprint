@@ -94,7 +94,7 @@ class Settings:
     """
 
     # ------------------------------------------------------------------ general
-    profile: str = field(default="development", metadata=_doc("Configuration profile: development, production or testing."))
+    profile: str = field(default="development", metadata=_doc("A set of defaults: development, production or testing."))
     data_dir: str = field(default="data", metadata=_doc("Root folder for the database, uploads, logs and job history."))
 
     # ------------------------------------------------------------------ audio
@@ -217,7 +217,7 @@ class Settings:
     sqlite_write_batch_rows: int = field(
         default=2_000_000,
         metadata=_doc(
-            "Fingerprint rows buffered in memory before they are written to SQLite in one sorted transaction. Each row takes about 16 bytes. 0 writes every track immediately. Buffered tracks are still searchable, and the buffer is flushed at the end of every indexing run and on shutdown."
+            "Fingerprints collected in memory before they are written to SQLite together. Each takes 24 bytes. They can be searched while they wait, and they are written at the end of every indexing run and on shutdown. Raise it for a big import, 0 writes every track at once."
         ),
     )
     postgres_dsn: str = field(default="", metadata=_doc("PostgreSQL connection string, e.g. postgresql://user:pass@host:5432/audiofp.", secret=True))
@@ -290,8 +290,8 @@ class Settings:
             "Comma-separated list of origins allowed to call the API from a browser. '*' allows any origin. Empty means same-origin only, which is all the bundled UI needs. Never use '*' on a server without an API key, because any website could then drive the API."
         ),
     )
-    server_threads: int = field(default=8, metadata=_doc("Worker threads for the production (waitress) server."))
-    trust_proxy: bool = field(default=False, metadata=_doc("Honour X-Forwarded-* headers from a reverse proxy."))
+    server_threads: int = field(default=8, metadata=_doc("Requests handled at the same time."))
+    trust_proxy: bool = field(default=False, metadata=_doc("Believe the X-Forwarded headers of the reverse proxy in front. Only turn it on when there is one."))
 
     # ------------------------------------------------------------------ logging
     log_level: str = field(default="INFO", metadata=_doc("Log level: DEBUG, INFO, WARNING, ERROR."))
@@ -585,14 +585,31 @@ def _read_dotenv(path: str) -> dict[str, str]:
     return result
 
 
+# The first setting of each section of the reference.
+_SECTIONS = {
+    "profile": "General",
+    "sample_rate": "Audio",
+    "peak_neighborhood_bins": "Fingerprints",
+    "top_k": "Searching",
+    "storage_type": "Database",
+    "upload_dir": "Files",
+    "index_workers": "Jobs",
+    "host": "Server and access",
+    "log_level": "Logging",
+}
+
+
 def describe_settings() -> list[dict[str, Any]]:
     """Field metadata as rows, for the docs tables and ``audiofp config --describe``."""
     rows = []
+    section = ""
     for f in fields(Settings):
+        section = _SECTIONS.get(f.name, section)
         default = f.default if f.default is not MISSING else (f.default_factory() if f.default_factory is not MISSING else None)  # type: ignore[misc]
         rows.append(
             {
                 "name": f.name,
+                "section": section,
                 "env": ENV_PREFIX + f.name.upper(),
                 "type": str(f.type).replace("<class '", "").replace("'>", ""),
                 "default": default,

@@ -589,13 +589,15 @@ def cmd_config(args: argparse.Namespace) -> int:
         if args.json:
             _print_json(rows)
             return EXIT_OK
-        print("| Setting | Environment variable | Type | Default | Description |")
-        print("|---|---|---|---|---|")
+        section = None
         for r in rows:
+            if r["section"] != section:
+                section = r["section"]
+                print(f"\n## {section}\n\n| Variable | Default | |\n|---|---|---|")
             default = r["default"]
-            default_str = "" if default in ("", [], None) else f"`{default}`"
-            flag = " *(fingerprint)*" if r["fingerprint"] else ""
-            print(f"| `{r['name']}` | `{r['env']}` | {r['type']} | {default_str} | {r['help']}{flag} |")
+            shown = str(default).lower() if isinstance(default, bool) else default
+            default_str = "" if default in ("", [], None) else f"`{shown}`"
+            print(f"| `{r['env']}` | {default_str} | {r['help']}{' (*)' if r['fingerprint'] else ''} |")
         return EXIT_OK
     settings = _settings_from_args(args)
     data = settings.public_dict()

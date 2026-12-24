@@ -284,7 +284,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                 "tags": ["Jobs"],
                 "summary": "Remove a finished job from history",
                 "parameters": [job_id_param],
-                "responses": {"200": {"description": "Removed"}, "400": _err("Still running")},
+                "responses": {"200": {"description": "Removed"}, "409": _err("Still running")},
             },
         },
         "/jobs/{job_id}/cancel": {
@@ -292,7 +292,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                 "tags": ["Jobs"],
                 "summary": "Cancel a queued or running job",
                 "parameters": [job_id_param],
-                "responses": {"200": _json("Job"), "400": _err("Already finished")},
+                "responses": {"200": _json("Job"), "409": _err("Already finished")},
             }
         },
         "/health": {
