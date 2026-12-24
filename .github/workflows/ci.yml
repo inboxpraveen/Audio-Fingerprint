@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -19,8 +22,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff
-      - run: ruff check fingerprint tests run.py
-      - run: ruff format --check fingerprint tests run.py
+      - run: ruff check .
+      - run: ruff format --check .
 
   test:
     name: Tests (${{ matrix.os }}, py${{ matrix.python }})
@@ -83,9 +86,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t audiofp:ci -f docker/Dockerfile .
+      - run: docker compose -f docker/docker-compose.yml --profile postgres config --quiet
+        env:
+          AUDIOFP_API_KEY: only-for-this-smoke-test
       - name: Smoke test the image
         run: |
-          docker run -d --name audiofp -p 5000:5000 audiofp:ci
+          if docker run --rm audiofp:ci; then echo "it must not start without a key"; exit 1; fi
+          docker run -d --name audiofp -p 5000:5000 --read-only --tmpfs /tmp --cap-drop ALL \
+            -v audiofp-ci:/data -e AUDIOFP_API_KEY=only-for-this-smoke-test audiofp:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:5000/api/v1/health; then exit 0; fi
             sleep 2

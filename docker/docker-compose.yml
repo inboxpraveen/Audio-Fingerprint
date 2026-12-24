@@ -1,7 +1,8 @@
-# docker compose -f docker/docker-compose.yml up --build
+# AUDIOFP_API_KEY=<a long random key> docker compose -f docker/docker-compose.yml up --build
 #
-# Default: single AudioFP container with SQLite on a named volume.
-# Optional: `--profile postgres` adds a PostgreSQL service and switches storage to it.
+# One AudioFP container with SQLite on a named volume. To use PostgreSQL, start it with the profile and switch:
+#
+#   AUDIOFP_STORAGE_TYPE=postgres docker compose -f docker/docker-compose.yml --profile postgres up --build
 
 services:
   audiofp:
@@ -10,30 +11,38 @@ services:
       dockerfile: docker/Dockerfile
     image: audiofp:latest
     ports:
-      # Loopback by default; set AUDIOFP_BIND=0.0.0.0 to expose on the network (and always set a key).
+      # Only this machine can connect. Put a reverse proxy with HTTPS in front, or set AUDIOFP_BIND=0.0.0.0.
       - "${AUDIOFP_BIND:-127.0.0.1}:5000:5000"
     environment:
-      AUDIOFP_PROFILE: production
-      AUDIOFP_API_KEY: ${AUDIOFP_API_KEY:?Set AUDIOFP_API_KEY (export it or put it in a .env file next to this compose file)}
+      AUDIOFP_API_KEY: ${AUDIOFP_API_KEY:?Set AUDIOFP_API_KEY in the environment or in a .env file next to this one}
+      AUDIOFP_SEARCH_KEY: ${AUDIOFP_SEARCH_KEY:-}
       AUDIOFP_STORAGE_TYPE: ${AUDIOFP_STORAGE_TYPE:-sqlite}
-      AUDIOFP_POSTGRES_DSN: ${AUDIOFP_POSTGRES_DSN:-postgresql://audiofp:audiofp@postgres:5432/audiofp}
-      # Mount your recordings read-only and list the mount here to allow folder indexing.
+      AUDIOFP_POSTGRES_DSN: postgresql://audiofp:${POSTGRES_PASSWORD:-audiofp}@postgres:5432/audiofp
       AUDIOFP_INDEX_ROOTS: /recordings
       AUDIOFP_LOG_FORMAT: json
     volumes:
       - audiofp-data:/data
+      # Your recordings, read-only. The server can index this folder where it is.
       - ${AUDIOFP_RECORDINGS:-./recordings}:/recordings:ro
-    # SIGTERM is a clean shutdown (jobs stop at the next file, buffered fingerprints are flushed);
-    # give it longer than Docker's 10 s default before the container is killed.
+    # The server writes to /data and /tmp and needs no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # On stop, jobs finish the file they are at and buffered fingerprints are written.
     stop_grace_period: 60s
     restart: unless-stopped
 
   postgres:
     image: postgres:16-alpine
     profiles: ["postgres"]
+    # Not published. Only the audiofp container can reach it.
     environment:
       POSTGRES_USER: audiofp
-      POSTGRES_PASSWORD: audiofp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-audiofp}
       POSTGRES_DB: audiofp
     volumes:
       - audiofp-pg:/var/lib/postgresql/data
