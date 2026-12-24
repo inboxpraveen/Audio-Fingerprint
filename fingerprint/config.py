@@ -202,8 +202,18 @@ class Settings:
     # ------------------------------------------------------------------ storage
     storage_type: str = field(default="sqlite", metadata=_doc("Storage backend: memory, sqlite or postgres."))
     sqlite_path: str = field(default="", metadata=_doc("SQLite database file. Defaults to <data_dir>/fingerprints.db."))
-    sqlite_cache_mb: int = field(default=64, metadata=_doc("SQLite page cache per connection in MB."))
-    sqlite_mmap_mb: int = field(default=256, metadata=_doc("SQLite memory-mapped I/O window in MB. 0 disables it."))
+    sqlite_cache_mb: int = field(
+        default=16,
+        metadata=_doc(
+            "SQLite page cache in MB. Every server thread has its own, so this multiplies. It matters little as long as sqlite_mmap_mb covers the database."
+        ),
+    )
+    sqlite_mmap_mb: int = field(
+        default=2048,
+        metadata=_doc(
+            "How much of the SQLite database is read through memory mapping, in MB. All threads share it and the operating system takes the memory back when something else needs it. 0 turns it off. SQLite itself allows about 2 GB."
+        ),
+    )
     sqlite_write_batch_rows: int = field(
         default=2_000_000,
         metadata=_doc(

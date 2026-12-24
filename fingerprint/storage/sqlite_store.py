@@ -61,6 +61,7 @@ import numpy as np
 from ..utils.exceptions import FingerprintCompatibilityError, StorageError
 from ..utils.files import ProcessLock
 from .base import StorageBackend, TrackRecord, normalize_tags, validate_track_changes
+from .hash_index import HashIndex
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +148,8 @@ class SQLiteStore(StorageBackend):
     def __init__(
         self,
         db_path: str,
-        cache_mb: int = 64,
-        mmap_mb: int = 256,
+        cache_mb: int = 16,
+        mmap_mb: int = 2048,
         timeout: float = 60.0,
         write_batch_rows: int = 2_000_000,
     ):
@@ -164,9 +165,7 @@ class SQLiteStore(StorageBackend):
         # (owning thread, connection) pairs; connections of threads that have exited are closed lazily
         self._connections: list[tuple[threading.Thread, sqlite3.Connection]] = []
         self._connections_lock = threading.Lock()
-        # Write buffer: (track ref, hashes, times) per track not yet on disk. Changed only with both locks held.
-        self._pending: list[tuple[int, np.ndarray, np.ndarray]] = []
-        self._pending_rows = 0
+        self._pending = HashIndex()  # the write buffer; changed only with both locks held
         self._pending_lock = threading.Lock()
         self._lost: list[TrackRecord] = []
         directory = os.path.dirname(os.path.abspath(db_path))
@@ -240,7 +239,7 @@ class SQLiteStore(StorageBackend):
     @property
     def pending_rows(self) -> int:
         with self._pending_lock:
-            return self._pending_rows
+            return self._pending.rows
 
     # ------------------------------------------------------------------ schema
     def _init_schema(self) -> None:
@@ -386,9 +385,8 @@ class SQLiteStore(StorageBackend):
                 self._drop_pending([int(existing[0])])
             if buffered:
                 with self._pending_lock:
-                    self._pending.append((ref, hashes, times))
-                    self._pending_rows += int(hashes.size)
-                    full = self._pending_rows >= self.write_batch_rows
+                    self._pending.add(ref, hashes, times)
+                    full = self._pending.rows >= self.write_batch_rows
                 if full:
                     self.flush()
         return record
@@ -402,12 +400,8 @@ class SQLiteStore(StorageBackend):
 
     # ------------------------------------------------------------------ batched writes
     def _drop_pending(self, refs: Iterable[int]) -> None:
-        gone = set(refs)
         with self._pending_lock:
-            kept = [item for item in self._pending if item[0] not in gone]
-            if len(kept) != len(self._pending):
-                self._pending = kept
-                self._pending_rows = int(sum(h.size for _r, h, _t in kept))
+            self._pending.remove(refs)
 
     @staticmethod
     def _insert_rows(conn: sqlite3.Connection, hashes: np.ndarray, refs: np.ndarray, times: np.ndarray) -> None:
@@ -427,27 +421,26 @@ class SQLiteStore(StorageBackend):
             # The batch stays in the buffer until it is committed, so searches find these tracks the whole time.
             # Nothing can be added or dropped meanwhile, that takes the write lock.
             with self._pending_lock:
-                pending = list(self._pending)
-            if not pending:
+                pending = self._pending.snapshot()
+            tracks = pending.refs
+            if not tracks:
                 return 0
-            hashes = np.concatenate([h for _r, h, _t in pending])
-            refs = np.concatenate([np.full(h.size, r, dtype=np.int64) for r, h, _t in pending])
-            times = np.concatenate([t for _r, _h, t in pending])
+            hashes, refs, times = pending.rows_by_hash()
             conn = self._conn()
             started = time.time()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 self._insert_rows(conn, hashes, refs, times)
-                for start in range(0, len(pending), 500):
-                    chunk = [r for r, _h, _t in pending[start : start + 500]]
+                for start in range(0, len(tracks), 500):
+                    chunk = tracks[start : start + 500]
                     conn.execute(f"UPDATE tracks SET flushed=1 WHERE ref IN ({','.join('?' * len(chunk))})", chunk)
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
                 self._rollback(conn)  # the rows are still in the buffer, the next flush tries again
                 raise StorageError(f"Failed to write {hashes.size} fingerprints: {exc}") from exc
             with self._pending_lock:
-                self._pending, self._pending_rows = [], 0
-            logger.info("Flushed %d fingerprints for %d track(s) in %.1fs", hashes.size, len(pending), time.time() - started)
+                self._pending = HashIndex()
+            logger.info("Flushed %d fingerprints for %d track(s) in %.1fs", hashes.size, len(tracks), time.time() - started)
             return int(hashes.size)
 
     def get_track(self, track_id: str) -> TrackRecord | None:
@@ -595,7 +588,7 @@ class SQLiteStore(StorageBackend):
             return self._empty_hash_result()
         # The buffer first, then the disk. The other way round, a flush in between would hide its tracks from both.
         with self._pending_lock:
-            pending = list(self._pending)
+            pending = self._pending.snapshot()
         cap = int(max_rows_per_hash or 0)
         try:
             index, refs, times, too_common = self._read_rows(wanted, cap)
@@ -603,17 +596,10 @@ class SQLiteStore(StorageBackend):
         except sqlite3.Error as exc:
             raise StorageError(f"Hash lookup failed: {exc}") from exc
 
-        on_disk = set(np.unique(refs).tolist()) if pending else set()
-        parts = [(index, refs, times)]
-        for ref, hashes, frames in pending:
-            if ref in on_disk:
-                continue  # flushed since we looked at the buffer
-            at = np.searchsorted(wanted, hashes)
-            hit = np.flatnonzero(wanted[np.minimum(at, wanted.size - 1)] == hashes)
-            if hit.size:
-                parts.append((at[hit], np.full(hit.size, ref, dtype=np.int64), frames[hit]))
-        if len(parts) > 1:
-            index, refs, times = (np.concatenate(column) for column in zip(*parts))
+        if pending.rows:
+            more = pending.lookup(wanted)
+            fresh = ~np.isin(more[1], np.unique(refs))  # the others were flushed since we looked at the buffer
+            index, refs, times = (np.concatenate((disk, buffer[fresh])) for disk, buffer in zip((index, refs, times), more))
         if cap and index.size:
             too_common |= np.bincount(index, minlength=wanted.size) > cap
         drop = too_common[index]
@@ -687,7 +673,7 @@ class SQLiteStore(StorageBackend):
         conn = self._conn()
         with self._write_lock:
             with self._pending_lock:
-                self._pending, self._pending_rows = [], 0
+                self._pending = HashIndex()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM fingerprints")

@@ -13,6 +13,7 @@ import pytest
 
 from fingerprint.api import create_app
 from fingerprint.config import Settings
+from fingerprint.storage.hash_index import HashIndex
 
 from .conftest import upload, wait_for_job
 
@@ -379,7 +380,7 @@ def test_tracks_lost_in_a_crash_are_indexed_again(sqlite_settings, audio_dir):
     storage.flush = lambda: 0  # nothing gets written before the "crash"
     track = upload(app.test_client(), str(audio_dir / "Gamma Call.wav"), tags="qa")["result"]["track"]
     assert storage.pending_rows > 0
-    storage._pending, storage._pending_rows = [], 0
+    storage._pending = HashIndex()
     app.extensions["audiofp"].close()
 
     app = create_app(settings=sqlite_settings, configure_logs=False)

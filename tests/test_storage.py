@@ -13,6 +13,7 @@ import pytest
 from fingerprint.config import Settings
 from fingerprint.storage import MemoryStore, SQLiteStore, TrackRecord, create_storage, normalize_tags, validate_track_changes
 from fingerprint.storage.base import META_SIGNATURE
+from fingerprint.storage.hash_index import HashIndex
 from fingerprint.utils.exceptions import FingerprintCompatibilityError, NotFoundError, StorageError, ValidationError
 
 POSTGRES_DSN = os.environ.get("AUDIOFP_TEST_POSTGRES_DSN")
@@ -267,7 +268,7 @@ def test_sqlite_batched_writes_are_searchable_and_flushed(tmp_path):
 
 def _crash(store: SQLiteStore) -> None:
     """End a store the way a killed process does: what is in memory is gone, and the lock is given up."""
-    store._pending, store._pending_rows = [], 0
+    store._pending = HashIndex()
     store.close()
 
 
@@ -323,6 +324,27 @@ def test_sqlite_tracks_stay_searchable_during_a_flush(tmp_path):
     seen.append(np.unique(store.query_hashes(probe)[0]).size)
     assert store.pending_rows == 0 and set(seen) == {expected}
     store.close()
+
+
+def test_hash_index_against_a_plain_list():
+    rng = np.random.default_rng(3)
+    index, rows = HashIndex(), []
+    for ref in range(1, 200):
+        n = int(rng.integers(0, 60))
+        hashes, times = rng.integers(0, 500, n), rng.integers(0, 1000, n)
+        index.add(ref, hashes, times)
+        rows += [(int(h), ref, int(t)) for h, t in zip(hashes, times)]
+        if ref % 3 == 0:
+            gone = int(rng.integers(1, ref + 1))
+            index.remove([gone])
+            rows = [row for row in rows if row[1] != gone]
+        if ref % 20 == 0:
+            wanted = np.unique(rng.integers(0, 500, 100))
+            at, refs, times = index.snapshot().lookup(wanted)
+            assert sorted(zip(wanted[at].tolist(), refs.tolist(), times.tolist())) == sorted(r for r in rows if r[0] in set(wanted.tolist()))
+    assert index.rows == len(rows) and len(index._segments) < 12
+    hashes, refs, times = index.rows_by_hash()
+    assert (np.diff(hashes) >= 0).all() and sorted(zip(hashes.tolist(), refs.tolist(), times.tolist())) == sorted(rows)
 
 
 def test_sqlite_refs_are_never_reused(tmp_path):

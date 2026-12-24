@@ -1,10 +1,6 @@
 """In-memory storage backend.
 
 Meant for tests, demos and throw-away experiments. Nothing survives a restart.
-The inverted index is a list of sorted segments, one per added track, merged
-into a single segment once there are more than ``MAX_SEGMENTS``. Adding a
-track never re-sorts the whole library and lookups stay vectorised
-(``searchsorted`` per segment).
 """
 
 from __future__ import annotations
@@ -17,8 +13,7 @@ from typing import Any
 import numpy as np
 
 from .base import StorageBackend, TrackRecord, normalize_tags, validate_track_changes
-
-MAX_SEGMENTS = 64
+from .hash_index import HashIndex
 
 
 class MemoryStore(StorageBackend):
@@ -30,9 +25,7 @@ class MemoryStore(StorageBackend):
         self._tracks: dict[str, TrackRecord] = {}  # keyed by track_id
         self._by_ref: dict[int, TrackRecord] = {}
         self._next_ref = 1
-        # Sorted index segments: (hashes sorted, refs, times). Deleted refs are masked out lazily.
-        self._segments: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        self._deleted_refs: set[int] = set()
+        self._index = HashIndex()
 
     # ------------------------------------------------------------------ meta
     def get_meta(self, key: str) -> str | None:
@@ -54,27 +47,8 @@ class MemoryStore(StorageBackend):
             self._next_ref += 1
             self._tracks[record.track_id] = record
             self._by_ref[record.ref] = record
-            h = np.asarray(hashes, dtype=np.int64)
-            t = np.asarray(times, dtype=np.int64)
-            order = np.argsort(h, kind="stable")
-            self._segments.append((h[order], np.full(h.size, record.ref, dtype=np.int64), t[order]))
-            if len(self._segments) > MAX_SEGMENTS:
-                self._compact()
+            self._index.add(record.ref, np.asarray(hashes, dtype=np.int64), np.asarray(times, dtype=np.int64))
             return copy.deepcopy(record)
-
-    def _compact(self) -> None:
-        """Merge all segments into one (drops rows of deleted tracks). Call with the lock held."""
-        if not self._segments:
-            return
-        hashes = np.concatenate([s[0] for s in self._segments])
-        refs = np.concatenate([s[1] for s in self._segments])
-        times = np.concatenate([s[2] for s in self._segments])
-        if self._deleted_refs:
-            keep = ~np.isin(refs, np.fromiter(self._deleted_refs, dtype=np.int64))
-            hashes, refs, times = hashes[keep], refs[keep], times[keep]
-            self._deleted_refs.clear()
-        order = np.argsort(hashes, kind="stable")
-        self._segments = [(hashes[order], refs[order], times[order])] if hashes.size else []
 
     def _remove_ref(self, ref: int | None) -> None:
         if ref is None:
@@ -82,9 +56,7 @@ class MemoryStore(StorageBackend):
         rec = self._by_ref.pop(ref, None)
         if rec is not None:
             self._tracks.pop(rec.track_id, None)
-        self._deleted_refs.add(int(ref))
-        if len(self._deleted_refs) > MAX_SEGMENTS:
-            self._compact()
+        self._index.remove([ref])
 
     def get_track(self, track_id: str) -> TrackRecord | None:
         with self._lock:
@@ -158,45 +130,18 @@ class MemoryStore(StorageBackend):
     def query_hashes(self, hash_values: np.ndarray, max_rows_per_hash: int | None = None, stats: dict | None = None):
         wanted = np.unique(np.asarray(hash_values, dtype=np.int64))
         with self._lock:
-            segments = list(self._segments)
-            deleted = np.fromiter(self._deleted_refs, dtype=np.int64) if self._deleted_refs else None
-        if not segments or wanted.size == 0:
-            if stats is not None:
-                stats["skipped_hashes"] = 0
-            return self._empty_hash_result()
-        parts = []
-        for hashes, refs, times in segments:
-            left = np.searchsorted(hashes, wanted, side="left")
-            right = np.searchsorted(hashes, wanted, side="right")
-            counts = right - left
-            hit = counts > 0
-            if not hit.any():
-                continue
-            left, counts = left[hit], counts[hit]
-            within = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
-            idx = np.repeat(left, counts) + within
-            parts.append((hashes[idx], refs[idx], times[idx]))
-        if not parts:
-            if stats is not None:
-                stats["skipped_hashes"] = 0
-            return self._empty_hash_result()
-        h = np.concatenate([p[0] for p in parts])
-        r = np.concatenate([p[1] for p in parts])
-        t = np.concatenate([p[2] for p in parts])
-        if deleted is not None:
-            keep = ~np.isin(r, deleted)
-            h, r, t = h[keep], r[keep], t[keep]
+            snapshot = self._index.snapshot()
+        index, refs, times = snapshot.lookup(wanted)
         skipped = 0
-        if max_rows_per_hash and h.size:
-            _u, inverse, counts = np.unique(h, return_inverse=True, return_counts=True)
-            heavy = counts > max_rows_per_hash
-            skipped = int(heavy.sum())
+        if max_rows_per_hash and index.size:
+            too_common = np.bincount(index, minlength=wanted.size) > max_rows_per_hash
+            skipped = int(np.count_nonzero(too_common))
             if skipped:
-                keep = ~heavy[inverse]
-                h, r, t = h[keep], r[keep], t[keep]
+                keep = ~too_common[index]
+                index, refs, times = index[keep], refs[keep], times[keep]
         if stats is not None:
             stats["skipped_hashes"] = skipped
-        return h, r, t
+        return wanted[index], refs, times
 
     # ------------------------------------------------------------------ stats
     def get_stats(self) -> dict[str, Any]:
@@ -214,5 +159,4 @@ class MemoryStore(StorageBackend):
         with self._lock:
             self._tracks.clear()
             self._by_ref.clear()
-            self._segments.clear()
-            self._deleted_refs.clear()
+            self._index = HashIndex()
