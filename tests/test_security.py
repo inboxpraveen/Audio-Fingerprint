@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import runpy
+import time
 
 import pytest
 
@@ -52,6 +53,22 @@ def test_search_key_may_look_but_not_touch(make_client, audio_dir):
     assert client.get("/api/v1/info", headers=SEARCH).get_json()["role"] == "search"
     assert client.get("/api/v1/info", headers=ADMIN).get_json()["role"] == "admin"
 
+    # Where things are on the server is nobody else's business.
+    client.post("/api/v1/tracks/index-directory", json={"directory_path": str(audio_dir)}, headers=ADMIN)
+    job_id = client.get("/api/v1/jobs", headers=ADMIN).get_json()["items"][0]["job_id"]
+    for _ in range(200):
+        if client.get(f"/api/v1/jobs/{job_id}", headers=ADMIN).get_json()["status"] not in ("pending", "running"):
+            break
+        time.sleep(0.05)
+
+    def shows_paths(path: str, key: dict) -> bool:
+        return audio_dir.parent.parent.as_posix() in client.get(f"/api/v1/{path}", headers=key).get_data(as_text=True).replace("\\\\", "/")
+
+    assert shows_paths(f"tracks/{track_id}", ADMIN) and shows_paths(f"jobs/{job_id}", ADMIN)
+    for path in ("tracks", f"tracks/{track_id}", "stats", "info", "jobs", f"jobs/{job_id}"):
+        assert not shows_paths(path, SEARCH), path
+    assert "succeeded" in client.get(f"/api/v1/jobs/{job_id}", headers=SEARCH).get_json()
+
     refused = [
         client.post("/api/v1/tracks", data={"audio": (io.BytesIO(wav), "clip.wav")}, content_type="multipart/form-data", headers=SEARCH),
         client.post("/api/v1/tracks/index-directory", json={"directory_path": str(audio_dir)}, headers=SEARCH),
@@ -61,7 +78,7 @@ def test_search_key_may_look_but_not_touch(make_client, audio_dir):
         client.put("/api/v1/settings", json={"top_k": 1}, headers=SEARCH),
     ]
     assert [r.status_code for r in refused] == [403] * len(refused)
-    assert client.get("/api/v1/tracks", headers=ADMIN).get_json()["total"] == 1
+    assert client.get("/api/v1/tracks", headers=ADMIN).get_json()["total"] == client.get("/api/v1/tracks", headers=SEARCH).get_json()["total"] > 1
 
 
 def test_wsgi_entry_point_refuses_to_run_without_a_key(tmp_path, monkeypatch):

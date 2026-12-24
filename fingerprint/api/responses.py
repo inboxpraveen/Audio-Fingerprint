@@ -84,9 +84,16 @@ def format_search(result: SearchResult) -> dict[str, Any]:
     }
 
 
-def format_job(job: Job, include_errors: bool = True) -> dict[str, Any]:
-    """Without errors, as in a list of jobs, the per-file lists in the result are left out as well."""
-    data = job.to_dict(include_errors=include_errors)
+def format_job(job: Job, include_errors: bool = True, include_paths: bool = True) -> dict[str, Any]:
+    """Without errors, as in a list of jobs, the per-file lists in the result are left out as well.
+
+    Without paths only the progress is left. File names, results and error messages all say where things are on
+    the server, and a search-only key has no business knowing that.
+    """
+    data = job.to_dict(include_errors=include_errors and include_paths)
+    if not include_paths:
+        label = data["label"].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        return data | {"label": label, "current_item": None, "result": None, "meta": {}, "error": None}
     if not include_errors and data["result"]:
         data["result"] = {k: v for k, v in data["result"].items() if k not in ("track_ids", "errors", "duplicates_of")}
     return data

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from flask import jsonify, request
+from flask import g, jsonify, request
 
 from ...jobs import ALL_STATUSES
 from ...utils.exceptions import ValidationError
+from ..auth import ADMIN
 from ..responses import format_job
 from ..validators import parse_bool, parse_int
 from . import api_bp, runtime
@@ -24,13 +25,13 @@ def list_jobs():
     limit = parse_int(request.args, "limit", 100, minimum=1, maximum=1000)
     include_errors = parse_bool(request.args, "include_errors", False)
     jobs = rt.jobs.list(status=status, job_type=job_type, limit=limit)
-    return jsonify({"items": [format_job(j, include_errors=include_errors) for j in jobs], "active": rt.jobs.active_count()})
+    return jsonify({"items": [format_job(j, include_errors=include_errors, include_paths=g.role == ADMIN) for j in jobs], "active": rt.jobs.active_count()})
 
 
 @api_bp.route("/jobs/<job_id>", methods=["GET"])
 def get_job(job_id: str):
     rt = runtime()
-    return jsonify(format_job(rt.jobs.get(job_id)))
+    return jsonify(format_job(rt.jobs.get(job_id), include_paths=g.role == ADMIN))
 
 
 @api_bp.route("/jobs/<job_id>/cancel", methods=["POST"])

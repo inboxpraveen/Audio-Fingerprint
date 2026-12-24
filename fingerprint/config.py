@@ -309,7 +309,7 @@ class Settings:
     # ------------------------------------------------------------------ derived helpers
     @property
     def sqlite_path_resolved(self) -> str:
-        return self.sqlite_path or os.path.join(self.data_dir, "fingerprints.db")
+        return os.path.normpath(self.sqlite_path or os.path.join(self.data_dir, "fingerprints.db"))
 
     @property
     def upload_dir_resolved(self) -> str:
