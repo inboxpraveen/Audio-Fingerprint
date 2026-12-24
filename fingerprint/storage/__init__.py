@@ -33,7 +33,6 @@ def create_storage(settings: Settings, *, check_compat: bool = True) -> StorageB
             cache_mb=settings.sqlite_cache_mb,
             mmap_mb=settings.sqlite_mmap_mb,
             write_batch_rows=settings.sqlite_write_batch_rows,
-            track_index=settings.sqlite_track_index,
         )
     elif kind == "postgres":
         from .postgres_store import PostgresStore

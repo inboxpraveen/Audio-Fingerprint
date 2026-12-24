@@ -1,4 +1,4 @@
-"""SQLite storage backend, the default for single-node deployments.
+"""SQLite storage backend, the default. One machine, no server to run.
 
 Design notes
 ------------
@@ -15,16 +15,29 @@ Design notes
   B-tree. Fingerprints are therefore buffered in memory (``write_batch_rows``)
   and written in one sorted transaction, which visits each leaf once per
   batch. The buffer is searched too, so a track is matchable the moment it is
-  added. ``flush()`` runs when the buffer fills, at the end of an indexing run
-  and on ``close()``. A track row carries ``flushed=0`` until its hashes are
-  on disk. After an unclean shutdown such tracks are removed at start-up and
-  logged, so they get re-indexed next time. The library never holds a track
-  that can't be matched.
-* Batch lookups load the query hashes into a temporary table and join, which
-  is one statement whatever the query size. Hashes that occur more than
+  added, and it stays searchable while it is being written. ``flush()`` runs
+  when the buffer fills, at the end of an indexing run and on ``close()``. A
+  track row carries ``flushed=0`` until its hashes are on disk. After an
+  unclean shutdown ``recover()`` returns those tracks, and the server or the
+  next ``audiofp index`` run indexes them again from their files.
+* Only one process at a time may buffer. It holds a lock on ``<database>.lock``
+  for as long as it runs. The operating system lets go of the lock when the
+  process dies, so a leftover file means nothing. A second process, say
+  ``audiofp stats`` next to a running server, sees that the lock is taken. It
+  leaves unflushed tracks alone, because they are in the other one's buffer,
+  and writes its own tracks straight to disk.
+* Track refs are never reused, so rows that outlive their track can't end up
+  belonging to a new one. Matches on a ref without a track are dropped.
+* A lookup sends all query hashes in one statement and gets one packed string
+  per hash back, which numpy parses in one go. A Python tuple for every row
+  would take most of the search time. Hashes that occur more than
   ``max_rows_per_hash`` times in the library ("stop words": hold-music loops,
-  test tones) are skipped. They carry almost no information but would
-  multiply the vote count.
+  test tones) are skipped after reading that many rows. They carry almost no
+  information but would multiply the vote count.
+* Deleting a track removes its row at once and leaves its fingerprints for
+  later. They are found by hash, not by track, so removing them means reading
+  the whole table. That happens when enough of them have piled up, or with
+  ``audiofp db vacuum``. Until then searches ignore them.
 * ``get_stats`` only touches the small ``tracks`` table and never scans the
   fingerprint table, so the UI can poll it freely.
 * The schema is versioned with ``PRAGMA user_version``. A v1 database (from
@@ -46,12 +59,18 @@ from typing import Any
 import numpy as np
 
 from ..utils.exceptions import FingerprintCompatibilityError, StorageError
+from ..utils.files import ProcessLock
 from .base import StorageBackend, TrackRecord, normalize_tags, validate_track_changes
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 INSERT_SLICE = 200_000  # rows converted to Python tuples at a time (bounds transient memory)
+
+# Fingerprints of deleted tracks are removed once there are this many of them and they make up this share of the
+# table. A scan of the first million rows takes well under a second.
+PURGE_MIN_ROWS = 1_000_000
+PURGE_SHARE = 0.1
 
 _TRACK_COLUMNS = (
     "ref",
@@ -69,6 +88,7 @@ _TRACK_COLUMNS = (
     "indexed_at",
     "tags",
     "metadata",
+    "signature",
 )
 _SELECT_TRACK = f"SELECT {', '.join(_TRACK_COLUMNS)} FROM tracks"
 
@@ -116,15 +136,21 @@ class SQLiteStore(StorageBackend):
     )
     # v3: a per-track flag telling whether its fingerprints have reached the disk (batched writes).
     _SCHEMA_V3 = ("ALTER TABLE tracks ADD COLUMN flushed INTEGER NOT NULL DEFAULT 1",)
+    # v4: which fingerprint parameters a track was made with (for re-indexing), refs that are never reused, and
+    # deleted tracks whose fingerprints are still in the table.
+    _SCHEMA_V4 = (
+        "ALTER TABLE tracks ADD COLUMN signature TEXT NOT NULL DEFAULT ''",
+        "INSERT OR REPLACE INTO meta (key, value) SELECT 'next_ref', COALESCE(MAX(ref), 0) + 1 FROM tracks",
+        "CREATE TABLE IF NOT EXISTS deleted_tracks (ref INTEGER PRIMARY KEY, num_hashes INTEGER NOT NULL)",
+    )
 
     def __init__(
         self,
         db_path: str,
         cache_mb: int = 64,
         mmap_mb: int = 256,
-        timeout: float = 30.0,
+        timeout: float = 60.0,
         write_batch_rows: int = 2_000_000,
-        track_index: bool = False,
     ):
         if db_path == ":memory:":
             raise StorageError("SQLite ':memory:' databases are per-connection and cannot be shared between threads; use AUDIOFP_STORAGE_TYPE=memory instead.")
@@ -133,19 +159,24 @@ class SQLiteStore(StorageBackend):
         self.mmap_mb = int(mmap_mb)
         self.timeout = float(timeout)
         self.write_batch_rows = max(0, int(write_batch_rows))
-        self.track_index = bool(track_index)
         self._local = threading.local()
         self._write_lock = threading.RLock()
         # (owning thread, connection) pairs; connections of threads that have exited are closed lazily
         self._connections: list[tuple[threading.Thread, sqlite3.Connection]] = []
         self._connections_lock = threading.Lock()
-        # Write buffer: (track ref, hashes, times) per track not yet on disk.
+        # Write buffer: (track ref, hashes, times) per track not yet on disk. Changed only with both locks held.
         self._pending: list[tuple[int, np.ndarray, np.ndarray]] = []
         self._pending_rows = 0
         self._pending_lock = threading.Lock()
+        self._lost: list[TrackRecord] = []
         directory = os.path.dirname(os.path.abspath(db_path))
         os.makedirs(directory, exist_ok=True)
-        self._init_schema()
+        self._process_lock = ProcessLock(db_path + ".lock")
+        try:
+            self._init_schema()
+        except BaseException:
+            self.close()
+            raise
 
     # ------------------------------------------------------------------ connections
     def _connect(self) -> sqlite3.Connection:
@@ -159,7 +190,7 @@ class SQLiteStore(StorageBackend):
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute(f"PRAGMA mmap_size={max(self.mmap_mb, 0) * 1024 * 1024}")
         conn.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
-        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_size_limit=67108864")  # give the disk space back after a large flush
         with self._connections_lock:
             self._prune_dead_connections()
             self._connections.append((threading.current_thread(), conn))
@@ -198,6 +229,7 @@ class SQLiteStore(StorageBackend):
             except sqlite3.Error:  # pragma: no cover (defensive)
                 pass
         self._local = threading.local()
+        self._process_lock.release()
 
     @property
     def open_connections(self) -> int:
@@ -218,28 +250,43 @@ class SQLiteStore(StorageBackend):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if version == 0 and "songs" in tables and "meta" not in tables:
                 raise FingerprintCompatibilityError(
-                    f"'{self.db_path}' was created by AudioFP 1.x. Its fingerprints use an incompatible hash "
-                    "layout and cannot be upgraded in place. Point AUDIOFP_SQLITE_PATH at a new file (or delete "
-                    "the old one) and re-index your library.",
+                    f"'{self.db_path}' was created by AudioFP 1.x and can't be upgraded. Point AUDIOFP_SQLITE_PATH at a new file (or delete "
+                    "the old one) and index your library again.",
                     details={"db_path": self.db_path, "schema_version": int(version)},
                 )
             if version > SCHEMA_VERSION:
                 raise StorageError(f"'{self.db_path}' uses schema version {version}, newer than this AudioFP supports ({SCHEMA_VERSION}). Upgrade AudioFP.")
             if version < SCHEMA_VERSION:
-                self._migrate(conn, int(version))
-            if self.track_index:
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_fp_track ON fingerprints (track_ref)")
-            self._repair_unflushed(conn)
+                self._migrate(conn)
 
-    def _migrate(self, conn: sqlite3.Connection, from_version: int) -> None:
-        """Apply schema steps from *from_version* up to :data:`SCHEMA_VERSION` in one transaction."""
+    def _take_ownership(self, conn: sqlite3.Connection) -> bool:
+        """Become the process that may buffer writes, if no other one is. Call with the write lock held."""
+        if self._process_lock.held:
+            return True
+        if not self._process_lock.acquire():
+            return False
+        self._collect_lost(conn)  # nobody else is alive, so whatever is unflushed is lost
+        return True
+
+    def recover(self) -> list[TrackRecord]:
+        with self._write_lock:
+            self._take_ownership(self._conn())
+            lost, self._lost = self._lost, []
+        return lost
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Apply the missing schema steps in one transaction."""
         try:
             conn.execute("BEGIN IMMEDIATE")
+            from_version = int(conn.execute("PRAGMA user_version").fetchone()[0])  # another process may have been faster
             if from_version < 2:
                 for statement in self._SCHEMA_V2:
                     conn.execute(statement)
             if from_version < 3:  # also runs for fresh databases: v2 created `tracks` without the column
                 for statement in self._SCHEMA_V3:
+                    conn.execute(statement)
+            if from_version < 4:
+                for statement in self._SCHEMA_V4:
                     conn.execute(statement)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -251,30 +298,20 @@ class SQLiteStore(StorageBackend):
             raise StorageError(f"Schema migration failed: {exc}") from exc
         logger.info("SQLite schema initialised (version %d) at %s", SCHEMA_VERSION, self.db_path)
 
-    def _repair_unflushed(self, conn: sqlite3.Connection) -> None:
-        """Remove tracks whose fingerprints never reached the disk (process died before a flush)."""
-        rows = conn.execute("SELECT ref, filename FROM tracks WHERE flushed=0").fetchall()
-        if not rows:
-            return
+    def _collect_lost(self, conn: sqlite3.Connection) -> None:
+        """Set aside the tracks whose fingerprints never reached the disk because the process died before a flush."""
         try:
+            # A flush writes the rows and sets the flag in one transaction, so these tracks have no rows to remove.
             conn.execute("BEGIN IMMEDIATE")
-            for ref, _name in rows:
-                conn.execute("DELETE FROM fingerprints WHERE track_ref=?", (ref,))
+            rows = conn.execute(f"{_SELECT_TRACK} WHERE flushed=0").fetchall()
             conn.execute("DELETE FROM tracks WHERE flushed=0")
             conn.execute("COMMIT")
         except sqlite3.Error as exc:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:  # pragma: no cover
-                pass
-            raise StorageError(f"Could not repair unflushed tracks: {exc}") from exc
-        names = ", ".join(name for _ref, name in rows[:5])
-        logger.warning(
-            "Removed %d track(s) whose fingerprints were lost in an unclean shutdown (%s%s); re-index them.",
-            len(rows),
-            names,
-            " ..." if len(rows) > 5 else "",
-        )
+            self._rollback(conn)
+            raise StorageError(f"Could not check for lost tracks: {exc}") from exc
+        self._lost += [self._row_to_record(row) for row in rows]
+        if rows:
+            logger.warning("%d track(s) were lost from memory when AudioFP was killed and have to be indexed again", len(rows))
 
     # ------------------------------------------------------------------ meta
     def get_meta(self, key: str) -> str | None:
@@ -302,20 +339,22 @@ class SQLiteStore(StorageBackend):
 
         conn = self._conn()
         with self._write_lock:
+            buffered = bool(self.write_batch_rows and hashes.size and self._take_ownership(conn))
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute("SELECT ref FROM tracks WHERE track_id=?", (record.track_id,)).fetchone()
                 if existing:
-                    self._drop_pending(int(existing[0]))
-                    conn.execute("DELETE FROM fingerprints WHERE track_ref=?", (existing[0],))
-                    conn.execute("DELETE FROM tracks WHERE ref=?", (existing[0],))
-                cur = conn.execute(
+                    self._delete_refs(conn, [int(existing[0])])
+                ref = int(conn.execute("SELECT value FROM meta WHERE key='next_ref'").fetchone()[0])
+                conn.execute("UPDATE meta SET value=? WHERE key='next_ref'", (str(ref + 1),))
+                conn.execute(
                     """
-                    INSERT INTO tracks (track_id, title, artist, filename, filepath, content_hash, duration,
-                                        num_peaks, num_hashes, source_type, file_size, indexed_at, tags, metadata, flushed)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO tracks (ref, track_id, title, artist, filename, filepath, content_hash, duration, num_peaks,
+                                        num_hashes, source_type, file_size, indexed_at, tags, metadata, signature, flushed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        ref,
                         record.track_id,
                         record.title,
                         record.artist,
@@ -330,35 +369,42 @@ class SQLiteStore(StorageBackend):
                         float(record.indexed_at),
                         json.dumps(record.tags),
                         json.dumps(record.metadata, default=str),
-                        0 if (self.write_batch_rows and hashes.size) else 1,
+                        record.signature,
+                        0 if buffered else 1,
                     ),
                 )
-                ref = int(cur.lastrowid)
-                if hashes.size and not self.write_batch_rows:
+                if hashes.size and not buffered:
                     self._insert_rows(conn, hashes, np.full(hashes.size, ref, dtype=np.int64), times)
                 conn.execute("COMMIT")
-            except sqlite3.Error as exc:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+            except (sqlite3.Error, UnicodeError) as exc:
+                self._rollback(conn)
                 raise StorageError(f"Failed to store track '{record.filename}': {exc}") from exc
 
-        record.ref = ref
-        record.num_hashes = int(hashes.size)
-        if hashes.size and self.write_batch_rows:
-            with self._pending_lock:
-                self._pending.append((ref, hashes, times))
-                self._pending_rows += int(hashes.size)
-                full = self._pending_rows >= self.write_batch_rows
-            if full:
-                self.flush()
+            record.ref = ref
+            record.num_hashes = int(hashes.size)
+            if existing:
+                self._drop_pending([int(existing[0])])
+            if buffered:
+                with self._pending_lock:
+                    self._pending.append((ref, hashes, times))
+                    self._pending_rows += int(hashes.size)
+                    full = self._pending_rows >= self.write_batch_rows
+                if full:
+                    self.flush()
         return record
 
+    @staticmethod
+    def _rollback(conn: sqlite3.Connection) -> None:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:  # nothing to roll back, BEGIN itself failed
+            pass
+
     # ------------------------------------------------------------------ batched writes
-    def _drop_pending(self, ref: int) -> None:
+    def _drop_pending(self, refs: Iterable[int]) -> None:
+        gone = set(refs)
         with self._pending_lock:
-            kept = [item for item in self._pending if item[0] != ref]
+            kept = [item for item in self._pending if item[0] not in gone]
             if len(kept) != len(self._pending):
                 self._pending = kept
                 self._pending_rows = int(sum(h.size for _r, h, _t in kept))
@@ -378,8 +424,10 @@ class SQLiteStore(StorageBackend):
     def flush(self) -> int:
         """Write buffered fingerprints to disk in one sorted transaction. Returns rows written."""
         with self._write_lock:
+            # The batch stays in the buffer until it is committed, so searches find these tracks the whole time.
+            # Nothing can be added or dropped meanwhile, that takes the write lock.
             with self._pending_lock:
-                pending, self._pending, self._pending_rows = self._pending, [], 0
+                pending = list(self._pending)
             if not pending:
                 return 0
             hashes = np.concatenate([h for _r, h, _t in pending])
@@ -395,14 +443,10 @@ class SQLiteStore(StorageBackend):
                     conn.execute(f"UPDATE tracks SET flushed=1 WHERE ref IN ({','.join('?' * len(chunk))})", chunk)
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                with self._pending_lock:  # keep the rows for a retry
-                    self._pending = pending + self._pending
-                    self._pending_rows += int(hashes.size)
+                self._rollback(conn)  # the rows are still in the buffer, the next flush tries again
                 raise StorageError(f"Failed to write {hashes.size} fingerprints: {exc}") from exc
+            with self._pending_lock:
+                self._pending, self._pending_rows = [], 0
             logger.info("Flushed %d fingerprints for %d track(s) in %.1fs", hashes.size, len(pending), time.time() - started)
             return int(hashes.size)
 
@@ -498,24 +542,46 @@ class SQLiteStore(StorageBackend):
                 refs += [int(r[0]) for r in conn.execute(f"SELECT ref FROM tracks WHERE track_id IN ({','.join('?' * len(chunk))})", chunk)]
             if not refs:
                 return 0
-            for ref in refs:
-                self._drop_pending(ref)
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                # delete in batches so the fingerprint table isn't scanned once per track
-                for i in range(0, len(refs), 500):
-                    chunk = refs[i : i + 500]
-                    placeholders = ",".join("?" * len(chunk))
-                    conn.execute(f"DELETE FROM fingerprints WHERE track_ref IN ({placeholders})", chunk)
-                    conn.execute(f"DELETE FROM tracks WHERE ref IN ({placeholders})", chunk)
+                self._delete_refs(conn, refs)
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._rollback(conn)
                 raise StorageError(f"Delete failed: {exc}") from exc
+            self._drop_pending(refs)
+            self._purge_if_worthwhile(conn)
         return len(refs)
+
+    @staticmethod
+    def _delete_refs(conn: sqlite3.Connection, refs: list[int]) -> None:
+        for i in range(0, len(refs), 500):
+            chunk = refs[i : i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(f"INSERT OR IGNORE INTO deleted_tracks SELECT ref, num_hashes FROM tracks WHERE ref IN ({placeholders}) AND flushed=1", chunk)
+            conn.execute(f"DELETE FROM tracks WHERE ref IN ({placeholders})", chunk)
+
+    def _purge_if_worthwhile(self, conn: sqlite3.Connection) -> None:
+        dead = int(conn.execute("SELECT COALESCE(SUM(num_hashes), 0) FROM deleted_tracks").fetchone()[0])
+        live = int(conn.execute("SELECT COALESCE(SUM(num_hashes), 0) FROM tracks").fetchone()[0])
+        if dead + live <= PURGE_MIN_ROWS or dead >= PURGE_SHARE * (dead + live):
+            self.purge_deleted()
+
+    def purge_deleted(self) -> int:
+        """Remove the fingerprints of deleted tracks. Reads the whole table once. Returns the rows removed."""
+        conn = self._conn()
+        with self._write_lock:
+            if conn.execute("SELECT 1 FROM deleted_tracks LIMIT 1").fetchone() is None:
+                return 0
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                removed = conn.execute("DELETE FROM fingerprints WHERE track_ref IN (SELECT ref FROM deleted_tracks)").rowcount
+                conn.execute("DELETE FROM deleted_tracks")
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                self._rollback(conn)
+                raise StorageError(f"Could not remove old fingerprints: {exc}") from exc
+        return int(removed)
 
     def count_tracks(self) -> int:
         return int(self._conn().execute("SELECT COUNT(*) FROM tracks").fetchone()[0])
@@ -523,67 +589,74 @@ class SQLiteStore(StorageBackend):
     # ------------------------------------------------------------------ hashes
     def query_hashes(self, hash_values: np.ndarray, max_rows_per_hash: int | None = None, stats: dict | None = None):
         wanted = np.unique(np.asarray(hash_values, dtype=np.int64))
+        if stats is not None:
+            stats["skipped_hashes"] = 0
         if wanted.size == 0:
             return self._empty_hash_result()
-        conn = self._conn()
-        skipped = 0
+        # The buffer first, then the disk. The other way round, a flush in between would hide its tracks from both.
+        with self._pending_lock:
+            pending = list(self._pending)
+        cap = int(max_rows_per_hash or 0)
         try:
-            conn.execute("CREATE TEMP TABLE IF NOT EXISTS query_hashes (hash_value INTEGER PRIMARY KEY)")
-            # One transaction for the fill: in autocommit mode every row would be its own commit.
-            conn.execute("BEGIN")
-            try:
-                conn.execute("DELETE FROM query_hashes")
-                conn.executemany("INSERT OR IGNORE INTO query_hashes (hash_value) VALUES (?)", ((int(h),) for h in wanted))
-                conn.execute("COMMIT")
-            except sqlite3.Error:
-                conn.execute("ROLLBACK")
-                raise
-            if max_rows_per_hash:
-                heavy = conn.execute(
-                    """
-                    SELECT q.hash_value FROM query_hashes AS q CROSS JOIN fingerprints AS f ON f.hash_value = q.hash_value
-                    GROUP BY q.hash_value HAVING COUNT(*) > ?
-                    """,
-                    (int(max_rows_per_hash),),
-                ).fetchall()
-                if heavy:
-                    skipped = len(heavy)
-                    conn.executemany("DELETE FROM query_hashes WHERE hash_value=?", heavy)
-            rows = conn.execute(
-                """
-                SELECT f.hash_value, f.track_ref, f.time_offset
-                FROM query_hashes AS q CROSS JOIN fingerprints AS f ON f.hash_value = q.hash_value
-                """
-            ).fetchall()
-            conn.execute("DELETE FROM query_hashes")
+            index, refs, times, too_common = self._read_rows(wanted, cap)
+            dead = [row[0] for row in self._conn().execute("SELECT ref FROM deleted_tracks")]
         except sqlite3.Error as exc:
             raise StorageError(f"Hash lookup failed: {exc}") from exc
 
-        parts = [np.array(rows, dtype=np.int64).reshape(-1, 3)] if rows else []
-        parts += self._pending_matches(wanted, max_rows_per_hash)
+        on_disk = set(np.unique(refs).tolist()) if pending else set()
+        parts = [(index, refs, times)]
+        for ref, hashes, frames in pending:
+            if ref in on_disk:
+                continue  # flushed since we looked at the buffer
+            at = np.searchsorted(wanted, hashes)
+            hit = np.flatnonzero(wanted[np.minimum(at, wanted.size - 1)] == hashes)
+            if hit.size:
+                parts.append((at[hit], np.full(hit.size, ref, dtype=np.int64), frames[hit]))
+        if len(parts) > 1:
+            index, refs, times = (np.concatenate(column) for column in zip(*parts))
+        if cap and index.size:
+            too_common |= np.bincount(index, minlength=wanted.size) > cap
+        drop = too_common[index]
+        if dead:
+            drop |= np.isin(refs, np.array(dead, dtype=np.int64))
+        if drop.any():
+            index, refs, times = index[~drop], refs[~drop], times[~drop]
         if stats is not None:
-            stats["skipped_hashes"] = skipped
-        if not parts:
-            return self._empty_hash_result()
-        arr = np.concatenate(parts) if len(parts) > 1 else parts[0]
-        return arr[:, 0], arr[:, 1], arr[:, 2]
+            stats["skipped_hashes"] = int(np.count_nonzero(too_common))
+        return wanted[index], refs, times
 
-    def _pending_matches(self, wanted: np.ndarray, max_rows_per_hash: int | None) -> list[np.ndarray]:
-        """Rows from the not-yet-flushed buffer that match *wanted* (so fresh tracks are searchable)."""
-        with self._pending_lock:
-            snapshot = list(self._pending)
-        parts: list[np.ndarray] = []
-        for ref, hashes, times in snapshot:
-            mask = np.isin(hashes, wanted, assume_unique=False)
-            if mask.any():
-                h = hashes[mask]
-                parts.append(np.column_stack([h, np.full(h.size, ref, dtype=np.int64), times[mask]]))
-        if parts and max_rows_per_hash:
-            merged = np.concatenate(parts)
-            _u, inverse, counts = np.unique(merged[:, 0], return_inverse=True, return_counts=True)
-            merged = merged[counts[inverse] <= max_rows_per_hash]
-            return [merged] if merged.size else []
-        return parts
+    def _read_rows(self, wanted: np.ndarray, cap: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``(position in wanted, ref, time)`` of every stored row, and which hashes have more than *cap* rows."""
+        too_common = np.zeros(wanted.size, dtype=bool)
+        cursor = self._conn().execute(
+            """
+            SELECT q.key, (SELECT group_concat(v) FROM
+                              (SELECT (track_ref << 32) | time_offset AS v FROM fingerprints WHERE hash_value = q.value LIMIT ?))
+            FROM json_each(?) AS q
+            """,
+            (cap + 1 if cap else -1, json.dumps(wanted.tolist())),
+        )
+        positions: list[int] = []
+        counts: list[int] = []
+        packed: list[str] = []
+        for position, rows in cursor:
+            if rows is None:
+                continue
+            count = rows.count(",") + 1
+            if cap and count > cap:
+                too_common[position] = True
+                continue
+            positions.append(position)
+            counts.append(count)
+            packed.append(rows)
+        if not packed:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty, empty, too_common
+        values = np.fromstring(",".join(packed), dtype=np.int64, sep=",")
+        return np.repeat(np.array(positions, dtype=np.int64), counts), values >> 32, values & 0xFFFFFFFF, too_common
+
+    def tag_counts(self) -> dict[str, int]:
+        return dict(self._conn().execute("SELECT t.value, COUNT(*) FROM tracks, json_each(tracks.tags) AS t GROUP BY t.value"))
 
     # ------------------------------------------------------------------ stats
     def get_stats(self) -> dict[str, Any]:
@@ -619,16 +692,15 @@ class SQLiteStore(StorageBackend):
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM fingerprints")
                 conn.execute("DELETE FROM tracks")
+                conn.execute("DELETE FROM deleted_tracks")
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._rollback(conn)
                 raise StorageError(f"Clear failed: {exc}") from exc
 
     def vacuum(self) -> None:
         self.flush()
+        self.purge_deleted()
         with self._write_lock:
             self._conn().execute("VACUUM")
 
