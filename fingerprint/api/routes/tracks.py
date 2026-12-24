@@ -6,18 +6,19 @@
 from __future__ import annotations
 
 import json
-import mimetypes
 import os
 import uuid
 
-from flask import jsonify, request, send_file
+from flask import g, jsonify, request, send_file
 
+from ...formats import mime_type_of
 from ...storage import SORTABLE_FIELDS, normalize_tags, validate_track_changes
-from ...utils.exceptions import NotFoundError, ValidationError
-from ...utils.files import ensure_dir, safe_filename
-from ..auth import STREAM_TOKEN_TTL, make_stream_token
+from ...utils.exceptions import AudioFPError, NotFoundError, ValidationError
+from ...utils.files import ensure_dir, is_within, safe_filename
+from ..auth import ADMIN, STREAM_TOKEN_TTL, make_stream_token
 from ..responses import format_job, format_page, format_track
-from ..validators import check_json_body_size, clean_directory_path, parse_bool, parse_choice, parse_int, parse_pagination, require_upload
+from ..uploads import keep_upload
+from ..validators import check_json_body_size, clean_directory_path, parse_bool, parse_choice, parse_pagination, require_upload
 from . import api_bp, runtime
 
 
@@ -67,16 +68,12 @@ def upload_track():
     stored_name = f"{uuid.uuid4().hex[:8]}_{safe_filename(original_name)}"
     upload_dir = ensure_dir(rt.settings.upload_dir_resolved)
     save_path = os.path.abspath(os.path.join(upload_dir, stored_name))
-    upload.save(save_path)
-
-    job = rt.start_upload_job(
-        save_path,
-        original_name,
-        title=fields["title"],
-        artist=fields["artist"],
-        tags=fields["tags"],
-        metadata=fields["metadata"],
-    )
+    keep_upload(upload, save_path)
+    try:
+        job = rt.start_upload_job(save_path, original_name, title=fields["title"], artist=fields["artist"], tags=fields["tags"], metadata=fields["metadata"])
+    except AudioFPError:  # the queue is full
+        os.remove(save_path)
+        raise
     return jsonify({"job_id": job.id, "job": format_job(job), "filename": original_name, "message": "Indexing started"}), 202
 
 
@@ -132,7 +129,7 @@ def list_tracks():
 def get_track(track_id: str):
     rt = runtime()
     record = rt.storage.require_track(track_id)
-    data = format_track(record, include_path=True)
+    data = format_track(record, include_path=g.role == ADMIN)
     data["file_exists"] = bool(record.filepath) and os.path.isfile(record.filepath)
     return jsonify(data)
 
@@ -186,8 +183,6 @@ def _remove_upload_file(rt, filepath: str, wanted: bool) -> bool:
     """Delete the file behind a track, but only if it lives in our upload folder."""
     if not wanted or not filepath:
         return False
-    from ...utils.files import is_within
-
     if not is_within(filepath, rt.settings.upload_dir_resolved):
         return False
     try:
@@ -216,10 +211,9 @@ def stream_track(track_id: str):
             code="file_missing",
             details={"track_id": track_id},
         )
-    mime, _ = mimetypes.guess_type(record.filename or path)
     return send_file(
         path,
-        mimetype=mime or "application/octet-stream",
+        mimetype=mime_type_of(record.filename or path),
         as_attachment=parse_bool(request.args, "download", False),
         download_name=record.filename or os.path.basename(path),
         conditional=True,  # enables Range / 206 responses
@@ -245,13 +239,6 @@ def stream_token(track_id: str):
 
 @api_bp.route("/tags", methods=["GET"])
 def list_tags():
-    """Distinct tags across the library (bounded scan of the most recent tracks)."""
-    rt = runtime()
-    limit = parse_int(request.args, "scan_limit", 2000, minimum=1, maximum=20000) or 2000
-    items, _ = rt.storage.list_tracks(limit=limit)
-    counts: dict[str, int] = {}
-    for item in items:
-        for tag in item.tags:
-            counts[tag] = counts.get(tag, 0) + 1
-    tags = sorted(({"tag": t, "count": c} for t, c in counts.items()), key=lambda x: (-x["count"], x["tag"]))
-    return jsonify({"tags": tags})
+    """All tags in the library, the most used first."""
+    counts = runtime().storage.tag_counts()
+    return jsonify({"tags": [{"tag": tag, "count": count} for tag, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]})

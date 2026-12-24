@@ -17,16 +17,17 @@ import re
 import time
 import uuid
 
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
 
 from .. import __version__
 from ..config import Settings
 from ..storage import StorageBackend
 from ..utils.logging import configure_logging, request_id_var
-from .auth import check_request
+from .auth import check_host, check_request
 from .errors import register_error_handlers
 from .runtime import Runtime
+from .uploads import UploadRequest, check_free_space, discard_incoming, incoming_dir
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,21 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sta
 
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _SECRET_QUERY_KEYS = ("api_key", "token")
+
+# Everything the UI needs comes from this server: no CDN, no inline scripts. Inline style attributes are used for
+# bar widths. blob: is for listening to a clip that was picked or recorded but not uploaded yet.
+_CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "img-src 'self' data:",
+        "media-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    )
+)
 
 
 def _loggable_path(req) -> str:
@@ -71,13 +87,16 @@ def create_app(
             backup_count=settings.log_backup_count,
         )
 
+    for note in settings.notes:
+        logger.warning(note)
+
     app = Flask("audiofp", static_folder=STATIC_DIR, static_url_path="/static")
+    app.request_class = UploadRequest
     app.config.update(
         MAX_CONTENT_LENGTH=settings.max_content_length,
-        JSON_SORT_KEYS=False,
-        DEBUG=settings.debug and not settings.is_production,
         PROPAGATE_EXCEPTIONS=False,
-        SEND_FILE_MAX_AGE_DEFAULT=0 if settings.debug else 3600,
+        SEND_FILE_MAX_AGE_DEFAULT=86400,  # the links to scripts and styles carry the version
+        UPLOAD_INCOMING=incoming_dir(settings),
     )
     app.json.sort_keys = False  # type: ignore[attr-defined]
 
@@ -89,7 +108,7 @@ def create_app(
 
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
 
-    runtime = Runtime(settings, storage=storage)
+    runtime = Runtime(settings, storage=storage, server=True)
     app.extensions["audiofp"] = runtime
     atexit.register(runtime.close)
 
@@ -101,8 +120,10 @@ def create_app(
         g.request_id = rid
         g.request_started = time.perf_counter()
         g._rid_token = request_id_var.set(rid)
+        check_host(request, settings)
         if request.path.startswith("/api/"):
-            check_request(request, settings.api_key)
+            g.role = check_request(request, settings)
+            check_free_space(request, settings)
 
     @app.after_request
     def _end_request(response):
@@ -110,6 +131,13 @@ def create_app(
         if rid:
             response.headers["X-Request-ID"] = rid
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if not settings.cors_origins:
+            response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
         if request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
             if settings.access_log:
@@ -119,6 +147,7 @@ def create_app(
 
     @app.teardown_request
     def _teardown(_exc):
+        discard_incoming()
         token = getattr(g, "_rid_token", None)
         if token is not None:
             try:
@@ -132,18 +161,24 @@ def create_app(
     app.register_blueprint(api_bp, url_prefix="/api/v1")
     register_error_handlers(app)
 
+    def _page(name: str) -> Response:
+        """An HTML file. The version in the links to scripts and styles makes browsers fetch new ones after an update."""
+        with open(os.path.join(STATIC_DIR, name), encoding="utf-8") as fh:
+            html = fh.read().replace("{{version}}", __version__)
+        return Response(html, mimetype="text/html", headers={"Cache-Control": "no-cache"})
+
     @app.route("/")
     def index():
-        return send_from_directory(STATIC_DIR, "index.html", max_age=0)
+        return _page("index.html")
 
     @app.route("/docs")
     def docs_page():
-        return send_from_directory(STATIC_DIR, "docs.html", max_age=0)
+        return _page("docs.html")
 
     @app.route("/api")
     @app.route("/api/v1")
     def api_root():
         return jsonify({"name": "AudioFP", "version": __version__, "openapi": "/api/v1/openapi.json", "docs": "/docs", "health": "/api/v1/health"})
 
-    logger.info("Flask app created (profile=%s, debug=%s)", settings.profile, app.config["DEBUG"])
+    runtime.start()
     return app

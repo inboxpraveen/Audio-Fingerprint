@@ -27,10 +27,10 @@ def _occurrence(o, fp: Fingerprint) -> dict[str, Any]:
         "query_end_sec": round(fp.frames_to_seconds(o.query_end_frames), 3),
         "track_start_sec": round(max(0.0, fp.frames_to_seconds(o.track_start_frames)), 3),
         "track_end_sec": round(max(0.0, fp.frames_to_seconds(o.track_end_frames)), 3),
-        "aligned_hashes": o.aligned_hashes,
+        "score": o.score,
         "confidence": o.confidence,
-        "peak_ratio": o.peak_ratio,
-        "quality": quality_label(o.confidence, o.peak_ratio),
+        "aligned_hashes": o.aligned_hashes,
+        "quality": quality_label(o.score),
     }
 
 
@@ -45,11 +45,10 @@ def format_match(match: TrackMatch, fp: Fingerprint) -> dict[str, Any]:
         "source_type": match.track.source_type if match.track else None,
         "tags": match.track.tags if match.track else [],
         "num_hashes": match.track.num_hashes if match.track else None,
+        "score": match.score,
         "confidence": match.confidence,
         "aligned_hashes": match.aligned_hashes,
-        "peak_ratio": match.peak_ratio,
         "quality": best["quality"],
-        "matched_rows": match.matched_rows,
         **{k: best[k] for k in ("offset_sec", "track_offset_sec", "query_offset_sec", "query_start_sec", "query_end_sec", "track_start_sec", "track_end_sec")},
         # Backwards-compatible alias (1.x clients).
         "match_offset_sec": best["track_offset_sec"],
@@ -74,20 +73,23 @@ def format_search(result: SearchResult) -> dict[str, Any]:
             "truncated": result.truncated,
         },
         "thresholds": {
+            "min_score": result.options.min_score,
             "min_confidence": result.options.min_confidence,
-            "min_aligned_hashes": result.options.min_aligned_hashes,
-            "min_peak_ratio": result.options.min_peak_ratio,
             "top_k": result.options.top_k,
         },
         "processing_time_ms": round(result.processing_ms, 1),
-        "diagnostics": result.extra.get("diagnostics", {}),
+        "diagnostics": result.diagnostics.to_dict(),
         # Backwards-compatible alias (1.x clients).
         "query_duration_sec": round(fp.duration_sec, 2),
     }
 
 
 def format_job(job: Job, include_errors: bool = True) -> dict[str, Any]:
-    return job.to_dict(include_errors=include_errors)
+    """Without errors, as in a list of jobs, the per-file lists in the result are left out as well."""
+    data = job.to_dict(include_errors=include_errors)
+    if not include_errors and data["result"]:
+        data["result"] = {k: v for k, v in data["result"].items() if k not in ("track_ids", "errors", "duplicates_of")}
+    return data
 
 
 def format_page(items: list[dict[str, Any]], total: int, page: int, per_page: int) -> dict[str, Any]:

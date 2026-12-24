@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from flask import jsonify, request
+from flask import g, jsonify, request
 
 from ...utils.exceptions import ValidationError
+from ..auth import ADMIN
 from ..openapi import build_openapi
 from ..validators import check_json_body_size
 from . import api_bp, runtime
@@ -21,7 +22,12 @@ def health():
 @api_bp.route("/info", methods=["GET"])
 def info():
     """Server capabilities: formats, limits, feature flags, fingerprint parameters, defaults."""
-    return jsonify(runtime().info())
+    data = runtime().info()
+    if g.role != ADMIN:  # a search-only key doesn't need to know where things are on the server
+        data["ffmpeg"].pop("path")
+        data["features"]["index_roots"] = []
+    data["role"] = g.role
+    return jsonify(data)
 
 
 @api_bp.route("/stats", methods=["GET"])
@@ -29,6 +35,8 @@ def stats():
     """Library statistics. Cheap, so polling it is fine."""
     rt = runtime()
     data = rt.storage.get_stats()
+    if g.role != ADMIN:
+        data.pop("db_path", None)
     data["total_songs"] = data.get("total_tracks", 0)  # deprecated alias
     data["jobs_active"] = rt.jobs.active_count()
     return jsonify(data)
@@ -47,7 +55,7 @@ def update_settings():
     check_json_body_size(request)
     body = request.get_json(silent=True)
     if not isinstance(body, dict) or not body:
-        raise ValidationError("Send a JSON object with one or more of: top_k, min_confidence, min_aligned_hashes, min_peak_ratio, mode")
+        raise ValidationError("Send a JSON object with one or more of: top_k, min_score, min_confidence, mode")
     updated = rt.update_runtime_settings(body)
     return jsonify({"message": "Settings updated", **updated})
 

@@ -6,6 +6,8 @@ import io
 import json
 import os
 import re
+import threading
+import time
 
 import pytest
 
@@ -13,6 +15,12 @@ from fingerprint.api import create_app
 from fingerprint.config import Settings
 
 from .conftest import upload, wait_for_job
+
+
+def stored_uploads(app) -> list[str]:
+    """What is in the upload folder, without the subfolder for files that are still being received."""
+    return [name for name in os.listdir(app.extensions["audiofp"].settings.upload_dir_resolved) if name != ".incoming"]
+
 
 # ---------------------------------------------------------------------------
 # system
@@ -99,13 +107,12 @@ def test_upload_search_edit_delete_flow(client, audio_dir, app):
     # a duplicate upload is reported as one, nothing gets indexed again and the file is discarded
     dup = upload(client, str(audio_dir / "Beta - Second Song.wav"), name="copy.wav")
     assert dup["skipped"] == 1 and dup["result"]["status"] == "duplicate" and dup["result"]["duplicate_of"] == track_id
-    uploads = os.listdir(app.extensions["audiofp"].settings.upload_dir_resolved)
-    assert len(uploads) == 1
+    assert len(stored_uploads(app)) == 1
 
     # a failed upload gets an error entry and its file is discarded too
     bad = upload(client, str(audio_dir / "broken.wav"))
     assert bad["status"] == "completed" and bad["failed"] == 1 and bad["errors"][0]["error_code"] == "audio_decode_error"
-    assert len(os.listdir(app.extensions["audiofp"].settings.upload_dir_resolved)) == 1
+    assert len(stored_uploads(app)) == 1
 
     # list / get / search
     page = client.get("/api/v1/tracks?q=second&sort=title&order=asc").get_json()
@@ -216,6 +223,91 @@ def test_occurrences_mode_via_api(client, audio_dir, tmp_path):
     assert all(o["offset_sec"] < 0 and o["query_start_sec"] <= o["query_end_sec"] for o in match["occurrences"])
 
 
+def test_bad_parameters_get_a_400(client, audio_dir):
+    wav = (audio_dir / "clip_second_song_at_12s.wav").read_bytes()
+
+    def search(**fields):
+        data = {"audio": (io.BytesIO(wav), "clip.wav"), **fields}
+        return client.post("/api/v1/search", data=data, content_type="multipart/form-data")
+
+    for fields in ({"min_score": "inf"}, {"min_confidence": "nan"}, {"min_score": "0"}, {"top_k": "1.5"}, {"max_occurrences": "9999"}):
+        r = search(**fields)
+        assert r.status_code == 400 and r.get_json()["details"]["field"] in fields, fields
+    assert client.get("/api/v1/tracks?page=" + "9" * 30).status_code == 400
+    assert client.post("/api/v1/tracks/index-directory", json={"directory_path": "a\0b"}).status_code == 400
+    assert client.post("/api/v1/tracks/index-directory", json={"directory_path": str(audio_dir), "tags": 5}).status_code == 400
+    assert client.put("/api/v1/settings", json={"min_score": True}).status_code == 400 or client.get("/api/v1/settings").get_json()["min_score"] >= 1
+
+
+def test_search_can_be_limited_to_a_tag(client, audio_dir):
+    upload(client, str(audio_dir / "Beta - Second Song.wav"), tags="music")
+
+    def found(**fields) -> bool:
+        with open(audio_dir / "clip_second_song_at_12s.wav", "rb") as fh:
+            return client.post("/api/v1/search", data={"audio": (fh, "clip.wav"), **fields}, content_type="multipart/form-data").get_json()["found"]
+
+    assert found() and found(tag="Music") and not found(tag="prompts")
+
+
+def test_limits_on_searches_and_jobs(tmp_path, audio_dir):
+    settings = Settings.load(
+        dotenv=False,
+        env={},
+        profile="testing",
+        data_dir=str(tmp_path),
+        max_concurrent_searches=1,
+        server_threads=4,
+        max_concurrent_jobs=1,
+        max_queued_jobs=1,
+        log_level="ERROR",
+    )
+    app = create_app(settings=settings, configure_logs=False)
+    rt = app.extensions["audiofp"]
+    release, entered = threading.Event(), threading.Semaphore(0)
+
+    def stuck(*_args, **_kwargs):
+        entered.release()
+        release.wait(20)
+        raise ValueError("released")
+
+    rt._search_file = stuck
+    wav = (audio_dir / "clip_unrelated.wav").read_bytes()
+
+    def post(path):
+        return app.test_client().post(path, data={"audio": (io.BytesIO(wav), "clip.wav")}, content_type="multipart/form-data")
+
+    # One search runs and one waits. The third is told to come back, so it doesn't take another server thread.
+    threads = [threading.Thread(target=post, args=("/api/v1/search",)) for _ in range(2)]
+    for t in threads:
+        t.start()
+    assert entered.acquire(timeout=5)
+    deadline = time.time() + 5
+    while rt._search_queue._value and time.time() < deadline:
+        time.sleep(0.01)
+    r = post("/api/v1/search")
+    assert r.status_code == 503 and r.get_json()["code"] == "server_busy" and r.headers["Retry-After"]
+
+    rt.indexer.index_file = stuck
+    assert post("/api/v1/tracks").status_code == 202
+    assert entered.acquire(timeout=5)
+    assert post("/api/v1/tracks").status_code == 202
+    r = post("/api/v1/tracks")
+    assert r.status_code == 429 and r.get_json()["code"] == "queue_full"
+    assert len(stored_uploads(app)) == 2, "the refused upload must not stay on disk"
+    release.set()
+    for t in threads:
+        t.join()
+    rt.close()
+
+
+def test_upload_is_refused_when_the_disk_is_nearly_full(client, app, monkeypatch):
+    from fingerprint.api import uploads
+
+    monkeypatch.setattr(uploads, "free_space_bytes", lambda _path: 10 * 1024 * 1024)
+    r = client.post("/api/v1/tracks", data={"audio": (io.BytesIO(b"\0" * 2_000_000), "clip.wav")}, content_type="multipart/form-data")
+    assert r.status_code == 507 and r.get_json()["code"] == "insufficient_storage" and stored_uploads(app) == []
+
+
 def test_runtime_settings_persist(client, app):
     assert client.get("/api/v1/settings").get_json()["mode"] == "identify"
     r = client.put("/api/v1/settings", json={"top_k": 7, "min_confidence": 0.1, "mode": "occurrences"})
@@ -234,9 +326,7 @@ def test_runtime_settings_persist(client, app):
 
 
 def test_runtime_close_waits_for_jobs_and_flushes(sqlite_settings):
-    """Shutdown cancels running jobs, lets them save their state and flushes buffered rows. Calling it more than once is fine."""
-    import threading
-
+    """Shutdown stops running jobs, lets them save their state and flushes buffered rows. Calling it more than once is fine."""
     app = create_app(settings=sqlite_settings, configure_logs=False)
     rt = app.extensions["audiofp"]
     started = threading.Event()
@@ -245,14 +335,60 @@ def test_runtime_close_waits_for_jobs_and_flushes(sqlite_settings):
         started.set()
         while True:
             job.check_cancelled()
-            threading.Event().wait(0.01)
+            time.sleep(0.01)
 
     job = rt.jobs.submit("directory", "slow", slow)
     assert started.wait(5)
     rt.close()
-    assert job.is_terminal and job.status == "cancelled"
+    assert job.status == "interrupted"  # nobody cancelled it, so the next start may continue it
     assert rt.storage.get_stats().get("pending_rows", 0) == 0
     rt.close()  # second call is a no-op
+
+
+def test_unfinished_jobs_continue_after_a_restart(sqlite_settings, audio_dir):
+    app = create_app(settings=sqlite_settings, configure_logs=False)
+    rt = app.extensions["audiofp"]
+    real, reached = rt.indexer.index_file, threading.Event()
+
+    def slow(*args, **kwargs):
+        reached.set()
+        time.sleep(0.3)
+        return real(*args, **kwargs)
+
+    rt.indexer.index_file = slow
+    ids = []
+    for name in ("Gamma Call.wav", "Alpha Band - First Song.wav", "Beta - Second Song.wav"):
+        with open(audio_dir / name, "rb") as fh:
+            r = app.test_client().post("/api/v1/tracks", data={"audio": (fh, name), "tags": "kept"}, content_type="multipart/form-data")
+        ids.append(r.get_json()["job_id"])
+    assert reached.wait(5)
+    rt.close()
+
+    app = create_app(settings=sqlite_settings, configure_logs=False)
+    client = app.test_client()
+    assert [wait_for_job(client, i)["status"] for i in ids] == ["completed"] * 3
+    tracks = client.get("/api/v1/tracks").get_json()["items"]
+    assert sorted(t["title"] for t in tracks) == ["First Song", "Gamma Call", "Second Song"] and all(t["tags"] == ["kept"] for t in tracks)
+    assert len(stored_uploads(app)) == 3 and not os.listdir(app.config["UPLOAD_INCOMING"])
+    app.extensions["audiofp"].close()
+
+
+def test_tracks_lost_in_a_crash_are_indexed_again(sqlite_settings, audio_dir):
+    app = create_app(settings=sqlite_settings, configure_logs=False)
+    storage = app.extensions["audiofp"].storage
+    storage.flush = lambda: 0  # nothing gets written before the "crash"
+    track = upload(app.test_client(), str(audio_dir / "Gamma Call.wav"), tags="qa")["result"]["track"]
+    assert storage.pending_rows > 0
+    storage._pending, storage._pending_rows = [], 0
+    app.extensions["audiofp"].close()
+
+    app = create_app(settings=sqlite_settings, configure_logs=False)
+    client = app.test_client()
+    (job,) = client.get("/api/v1/jobs?type=recovery").get_json()["items"]
+    assert wait_for_job(client, job["job_id"])["succeeded"] == 1
+    again = client.get(f"/api/v1/tracks/{track['track_id']}").get_json()
+    assert again["title"] == "Gamma Call" and again["tags"] == ["qa"] and again["num_hashes"] == track["num_hashes"]
+    app.extensions["audiofp"].close()
 
 
 def test_api_key_auth(tmp_path, audio_dir):
