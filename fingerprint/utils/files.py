@@ -6,8 +6,11 @@ import hashlib
 import os
 import re
 import shutil
+import sys
+import time
 import unicodedata
 from pathlib import Path
+from typing import IO
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._ \-()\[\]]+")
 
@@ -45,7 +48,7 @@ def is_within(path: str | os.PathLike, root: str | os.PathLike) -> bool:
     try:
         p = Path(path).resolve()
         r = Path(root).resolve()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: the path contains a NUL character
         return False
     return p == r or r in p.parents
 
@@ -64,6 +67,65 @@ def ensure_dir(path: str | os.PathLike) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def write_atomic(path: str | os.PathLike, text: str) -> None:
+    """Write a text file so that readers see the old content or the new, never half of it."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # on Windows this fails for as long as somebody else is reading the file
+            if attempt == 19:
+                raise
+            time.sleep(0.01)
+
+
+class ProcessLock:
+    """An advisory lock on a file that only one process can hold.
+
+    The operating system releases it when the process ends, however it ends. On a file system without locking
+    (some network shares) :meth:`acquire` returns False, the same as when somebody else has it.
+    """
+
+    def __init__(self, path: str | os.PathLike):
+        self.path = str(path)
+        self._handle: IO[bytes] | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+    def acquire(self) -> bool:
+        if self._handle is not None:
+            return True
+        try:
+            handle = open(self.path, "ab")  # noqa: SIM115 (kept open for as long as the lock is held)
+        except OSError:
+            return False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            handle.close()  # closing gives up the lock
 
 
 def free_space_bytes(path: str | os.PathLike) -> int | None:

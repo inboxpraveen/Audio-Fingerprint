@@ -139,6 +139,13 @@ class MatchingError(AudioFPError):
     http_status = 500
 
 
+class BusyError(AudioFPError):
+    """The server is at its limit right now. The same request may work a few seconds later."""
+
+    code = "server_busy"
+    http_status = 503
+
+
 class JobError(AudioFPError):
     """A background job could not be created or controlled."""
 

@@ -25,6 +25,42 @@ AUDIO_EXTENSIONS: frozenset[str] = NATIVE_AUDIO_EXTENSIONS | FFMPEG_AUDIO_EXTENS
 SUPPORTED_EXTENSIONS: frozenset[str] = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 
 
+# What to send when a file is played back. Python's mimetypes module isn't used because its answers depend on the
+# machine: on Windows it reads the registry, and .ts may come back as a text type.
+_MIME_TYPES = {
+    ".wav": "audio/wav",
+    ".wave": "audio/wav",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+    ".aifc": "audio/aiff",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".weba": "audio/webm",
+    ".wma": "audio/x-ms-wma",
+    ".amr": "audio/amr",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".ts": "video/mp2t",
+    ".mts": "video/mp2t",
+    ".3gp": "video/3gpp",
+}
+
+
+def mime_type_of(path_or_name: str) -> str:
+    return _MIME_TYPES.get(extension_of(path_or_name), "application/octet-stream")
+
+
 def extension_of(path_or_name: str) -> str:
     """Return the lower-cased extension of *path_or_name* including the dot (empty if none)."""
     return os.path.splitext(str(path_or_name))[1].lower()

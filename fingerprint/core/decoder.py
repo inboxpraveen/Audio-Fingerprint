@@ -36,7 +36,14 @@ from ..utils.exceptions import AudioDecodeError, FFmpegNotFoundError, Unsupporte
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FFMPEG = os.environ.get("AUDIOFP_FFMPEG_BINARY", "ffmpeg")
+DEFAULT_FFMPEG = "ffmpeg"
+
+# ffmpeg picks the demuxer from the content of a file, not from its name. Among the formats it knows are playlists
+# (concat, HLS, DASH) that make it open other files and URLs, so a text file renamed to .mp4 could read whatever the
+# server can. Uploads therefore only ever reach the container formats listed here, over the file protocol.
+FFMPEG_DEMUXERS = (
+    "aac,ac3,aiff,amr,amrnb,amrwb,asf,au,avi,caf,dts,dtshd,eac3,flac,flv,loas,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,mpegvideo,ogg,w64,wav"
+)
 
 FFMPEG_INSTALL_HINT = (
     "Install ffmpeg and make sure it is on PATH: Windows: winget install Gyan.FFmpeg | macOS: brew install ffmpeg | Debian/Ubuntu: sudo apt install ffmpeg"
@@ -166,8 +173,12 @@ def _iter_ffmpeg(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        FFMPEG_DEMUXERS,
         "-i",
-        path,
+        f"file:{os.path.abspath(path)}",
         "-vn",
         "-sn",
         "-dn",  # audio only
@@ -199,7 +210,7 @@ def _iter_ffmpeg(
             line = raw.decode("utf-8", errors="replace").rstrip()
             if line:
                 # ffmpeg echoes the input path; don't leak where the file lives on the server
-                stderr_tail.append(line.replace(path, name))
+                stderr_tail.append(line.replace(f"file:{os.path.abspath(path)}", name).replace(path, name))
 
     drain_thread = threading.Thread(target=_drain, name="ffmpeg-stderr", daemon=True)
     drain_thread.start()
