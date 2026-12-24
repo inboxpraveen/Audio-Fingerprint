@@ -132,8 +132,13 @@ def test_demo_scan_and_reindex(cli_env, capsys, tmp_path, monkeypatch):
     for name, pattern, start in expected:
         assert any(f == name and p == pattern and abs(s - start) < 0.6 for f, p, s in found), (name, pattern, start)
 
-    assert main(["scan", calls, "--tag", "other", "--json", *cli_env]) == EXIT_OK
-    assert json.loads(capsys.readouterr().out)["occurrences"] == []
+    # A typing mistake must not look like a report in which every call is missing something.
+    assert main(["scan", calls, "--tag", "other", *cli_env]) == EXIT_USAGE
+    assert "no track in the library has the tag 'other'" in capsys.readouterr().err
+    assert main(["scan", calls, "--expect", "Complience disclaimer", *cli_env]) == EXIT_USAGE
+    assert "'Complience disclaimer'" in capsys.readouterr().err
+    assert main(["scan", calls, "--expect", "demo", "--tag", "demo", "--json", *cli_env]) == EXIT_ERROR  # one call has none of them
+    assert [os.path.basename(a["file"]) for a in json.loads(capsys.readouterr().out)["absent"]] == ["Call 1045 (outbound).wav"]
 
     # Other fingerprint settings: the library refuses to open until it has been indexed again.
     monkeypatch.setenv("AUDIOFP_FAN_VALUE", "8")

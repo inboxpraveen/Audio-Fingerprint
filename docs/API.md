@@ -101,7 +101,7 @@ Adding files happens in the background. The answer comes at once, with status 20
 {"job_id": "eb5632517d59476b922cebe8ebe85ef1", "job": {"status": "pending"}, "filename": "prompt.wav", "message": "Indexing started"}
 ```
 
-A file that is in the library already is skipped, whatever its name.
+A file that is in the library already is skipped, whatever its name. If the request has tags that the track doesn't have yet, it gets them.
 
 A list has `items`, `total`, `page`, `per_page` and `pages`.
 

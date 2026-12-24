@@ -117,6 +117,17 @@ def test_index_file_options_and_dedupe_modes(settings, audio_dir, tmp_path):
     indexer.close()
 
 
+def test_a_skipped_duplicate_still_gets_the_new_tags(settings, audio_dir):
+    store = MemoryStore()
+    indexer = Indexer(settings, store)
+    song = str(audio_dir / "Beta - Second Song.wav")
+    indexer.index_file(song, tags="music")
+    again = indexer.index_file(song, tags=["Prompt", "music"])
+    assert again.status == "duplicate" and again.track.tags == ["music", "prompt"]
+    assert store.list_tracks(tag="prompt")[1] == 1
+    assert indexer.index_file(song).track.tags == ["music", "prompt"]
+
+
 def test_identical_files_in_one_batch_are_deduplicated(settings, audio_dir, tmp_path):
     """Two byte-identical files indexed concurrently must yield exactly one track."""
     store = MemoryStore()

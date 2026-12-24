@@ -84,7 +84,7 @@ Call 1042 (long hold).wav  0:14-0:26  Hold music  (strong, score 104)
   missing in Call 1045 (outbound).wav: Compliance disclaimer
 ```
 
-The exit code is 1 when something is missing, so this fits into a nightly job. For your own files, replace the two folders.
+The exit code is 1 when a prompt is missing and 2 when the command itself was wrong, so this fits into a nightly job. For your own files, replace the two folders.
 
 ## The web page
 
@@ -106,7 +106,7 @@ Open <http://127.0.0.1:5000>. Drop a file on the page or record with the microph
 Over HTTP:
 
 ```bash
-# add a recording to the library
+# add a recording to the library, which takes a moment in the background
 curl -F file=@prompt.wav -F tags=prompt http://127.0.0.1:5000/api/v1/tracks
 
 # find every known prompt in a call

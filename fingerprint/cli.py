@@ -302,6 +302,16 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if rt.storage.count_tracks() == 0:
             print("The library is empty. Index the patterns to look for first: audiofp index ./patterns", file=sys.stderr)
             return EXIT_ERROR
+        # A name nobody has would be reported as missing in every file. That is a typing mistake, not a finding.
+        patterns = rt.storage.list_tracks(tag=args.tag, limit=0)[0]
+        if not patterns:
+            print(f"error: no track in the library has the tag '{args.tag}'", file=sys.stderr)
+            return EXIT_USAGE
+        known = {(p.title or p.filename).lower() for p in patterns} | {tag for p in patterns for tag in p.tags}
+        unknown = [wanted for wanted in args.expect or [] if wanted.lower() not in known]
+        if unknown:
+            print(f"error: nothing in the library is called or tagged {', '.join(map(repr, unknown))}. See: audiofp tracks list", file=sys.stderr)
+            return EXIT_USAGE
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for done, (path, result) in enumerate(zip(paths, pool.map(try_search, paths)), 1):
                 if not args.quiet and sys.stderr.isatty():

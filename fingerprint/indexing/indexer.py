@@ -161,11 +161,11 @@ class Indexer:
                 existing = self.storage.find_by_content_hash(content_hash)
                 if existing is not None:
                     logger.info("Skipping %s: identical content already indexed as %s", display_name, existing.track_id)
-                    return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                    return self._already_there(path, existing, tags, started)
             elif self.settings.dedupe == "path":
                 existing = self.storage.find_by_filepath(path)
                 if existing is not None:
-                    return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                    return self._already_there(path, existing, tags, started)
 
             fp = self.fingerprinter.fingerprint_file(path, display_name=display_name)
 
@@ -192,11 +192,11 @@ class Indexer:
                 if self.settings.dedupe == "content":
                     existing = self.storage.find_by_content_hash(content_hash)
                     if existing is not None:
-                        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                        return self._already_there(path, existing, tags, started)
                 elif self.settings.dedupe == "path":
                     existing = self.storage.find_by_filepath(path)
                     if existing is not None:
-                        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                        return self._already_there(path, existing, tags, started)
                 stored = self.storage.add_track(record, fp.hashes, fp.hash_times)
             elapsed = time.time() - started
             logger.info(
@@ -214,6 +214,13 @@ class Indexer:
             raise
         except Exception as exc:
             return self._failure(path, display_name, exc, started)
+
+    def _already_there(self, path: str, existing: TrackRecord, tags: Iterable[str] | str | None, started: float) -> IndexOutcome:
+        """The file is skipped, but its new tags are not. Otherwise a search for that tag would never find it."""
+        new = [tag for tag in normalize_tags(tags) if tag not in existing.tags]
+        if new:
+            existing = self.storage.update_track(existing.track_id, {"tags": [*existing.tags, *new]})
+        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
 
     @staticmethod
     def _nothing_to_index(path: str, started: float) -> IndexOutcome:

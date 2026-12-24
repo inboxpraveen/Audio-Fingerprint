@@ -39,7 +39,7 @@ audiofp index prompts/ --tags prompt
 audiofp scan calls/ --tag prompt --expect "Compliance disclaimer" --out report.csv
 ```
 
-`report.csv` has one row for every place a prompt was found. The calls without the disclaimer are listed at the end, and the exit code is 1 if there are any.
+`report.csv` has one row for every place a prompt was found. The calls without the disclaimer are listed at the end, and the exit code is 1 if there are any. A tag or a name that isn't in the library is an error with exit code 2.
 
 The disclaimer has to come in the first 30 seconds:
 
