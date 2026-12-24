@@ -29,7 +29,16 @@ It prints the same table for your recordings, along with the false alarms descri
 
 The second part of the benchmark plays known prompts of 3 to 7 seconds inside phone calls and searches for them with the whole call. It found all 1,406 of them, including prompts four times quieter than the conversation (12 dB) and calls with a loud click in them, with 3 false reports. Positions are off by about 0.02 seconds.
 
-For comparison, version 2.0 found 87% of clean generated clips of 3 seconds, 37% of those with noise as loud as the speech, and none in a file with a loud click in it.
+Version 2.0 did one half of the same test, with these results for clips of 3 seconds:
+
+| The clip | 2.0, generated | 3.0, generated | 2.0, voices | 3.0, voices |
+|---|---|---|---|---|
+| Clean | 87% | 100% | 100% | 100% |
+| Noise as loud as the speech | 37% | 68% | 75% | 93% |
+| Phone line with noise | 55% | 95% | 83% | 93% |
+| One loud click | 0% | 100% | 0% | 100% |
+
+It found 323 of 716 prompts in calls, version 3.0 found all of them. False alarms with the synthetic voices went up a little, from 0.4% to 1.1%.
 
 ## False alarms
 
