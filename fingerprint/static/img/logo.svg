@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="AudioFP">
+  <rect width="64" height="64" fill="#d9e572"/>
+  <circle cx="32" cy="32" r="27" fill="#2e3604"/>
+  <g fill="none" stroke="#d9e572" stroke-width="1.2" opacity=".55"><circle cx="32" cy="32" r="22.5"/><circle cx="32" cy="32" r="18"/><circle cx="32" cy="32" r="13.5"/></g>
+  <circle cx="32" cy="32" r="8.5" fill="#d9e572"/>
+  <circle cx="32" cy="32" r="2" fill="#2e3604"/>
+  <path d="M11 45 41 57 45.500 45 15.500 33z" fill="#d4481a"/>
+  <path d="M17.500 42.500 22 46.500 27.500 42.500 32 50 38 47" fill="none" stroke="#d9e572" stroke-width="2.200" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
