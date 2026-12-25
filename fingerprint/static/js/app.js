@@ -147,7 +147,7 @@
         };
         actions.forEach((a) => {
           const b = document.createElement("button");
-          b.className = `btn ${a.kind || "btn-ghost"}`; b.textContent = a.label;
+          b.className = `btn ${a.kind || ""}`; b.textContent = a.label;
           b.onclick = () => finish(a.value !== undefined ? a.value : (input ? $("#modal-input").value : true));
           act.appendChild(b);
         });
@@ -171,20 +171,20 @@
     async prompt(err) {
       if (this.prompting) return;
       this.prompting = true;
-      const value = await modal.prompt("API key required", (err && err.message) || "This server requires an API key.", { type: "password", placeholder: "Paste the value of AUDIOFP_API_KEY" });
+      const value = await modal.prompt("API key required", (err && err.message) || "This server requires an API key.", { type: "password", placeholder: "Paste the key" });
       this.prompting = false;
-      if (value) { prefs.set("apiKey", value.trim()); toast("API key saved, retrying", "ok"); location.reload(); }
+      if (value) { prefs.set("apiKey", value.trim()); toast("API key saved", "ok"); location.reload(); }
     },
   };
 
   /* ------------------------------------------------------------------ theme */
   const theme = {
     apply() {
-      const pref = prefs.get("theme", "dark");
-      const dark = pref === "system" ? window.matchMedia("(prefers-color-scheme: dark)").matches : pref !== "light";
+      const pref = prefs.get("theme", "system");
+      const dark = pref === "dark" || (pref === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
       document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
       $$("[data-action='toggle-theme']").forEach((b) => (b.innerHTML = dark ? ICON.sun : ICON.moon));
-      $$("[data-theme-set]").forEach((b) => { const on = b.dataset.themeSet === pref; b.classList.toggle("btn-primary", on); b.classList.toggle("btn-ghost", !on); b.setAttribute("aria-pressed", String(on)); });
+      $$("[data-theme-set]").forEach((b) => { const on = b.dataset.themeSet === pref; b.classList.toggle("btn-primary", on); b.setAttribute("aria-pressed", String(on)); });
     },
     set(pref) { prefs.set("theme", pref); this.apply(); },
     toggle() { this.set(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"); },
@@ -219,8 +219,9 @@
       try {
         this.health = await api.get("/health");
         if (!this.info) this.info = await api.get("/info");
-        const stats = await api.get("/stats");
-        this.renderStats(stats);
+        document.documentElement.dataset.role = this.info.role;
+        const [stats, tags] = await Promise.all([api.get("/stats"), api.get("/tags")]);
+        this.renderStats(stats); this.renderTags(tags.tags);
         const ok = this.health.status === "ok";
         this.pill(ok ? "" : "warn", `${fmt.num(stats.total_tracks)} track${stats.total_tracks === 1 ? "" : "s"}${this.health.ffmpeg && !this.health.ffmpeg.available ? ", no ffmpeg" : ""}`);
         const active = (this.health.jobs && this.health.jobs.active) || 0;
@@ -238,22 +239,27 @@
       $("#st-duration").textContent = fmt.dur(s.total_duration_sec);
       $("#st-storage").textContent = (s.storage_type || "-") + (s.db_size_bytes ? `, ${fmt.size(s.db_size_bytes)}` : "");
     },
+    renderTags(tags) {
+      [["#lib-tag", "All tags"], ["#opt-tag", "all tracks"]].forEach(([sel, all]) => {
+        const el = $(sel), value = el.value;
+        el.innerHTML = `<option value="">${all}</option>` + tags.map((t) => `<option value="${esc(t.tag)}">${esc(t.tag)} (${t.count})</option>`).join("");
+        if (tags.some((t) => t.tag === value)) el.value = value;
+      });
+    },
     applyFeatures() {
       const info = this.info; if (!info) return;
       const fmts = info.formats;
-      const popular = ["mp3", "wav", "flac", "ogg", "m4a", "mp4", "mkv", "mov", "webm"];
-      const supported = new Set([...fmts.native_audio, ...fmts.ffmpeg_audio, ...fmts.video]);
-      const needsFfmpeg = new Set([...fmts.ffmpeg_audio, ...fmts.video]);
-      $("#search-formats").innerHTML = popular.filter((f) => supported.has(f)).map((f) => `<span class="badge ${needsFfmpeg.has(f) && !info.ffmpeg.available ? "warn" : ""}" title="${needsFfmpeg.has(f) ? "decoded with ffmpeg" : "decoded natively"}">${esc(f.toUpperCase())}</span>`).join("")
-        + `<span class="badge" title="${esc([...supported].sort().join(", "))}">+${supported.size - popular.length} more</span>`
-        + (info.ffmpeg.available ? "" : `<span class="badge warn" title="Install ffmpeg on the server to decode video, M4A/AAC and WMA">ffmpeg not installed</span>`);
+      const video = info.ffmpeg.available;
+      const all = [...fmts.native_audio, ...(video ? [...fmts.ffmpeg_audio, ...fmts.video] : [])];
+      $("#search-formats").textContent = video ? "MP3, WAV, FLAC, OGG, M4A, MP4, MKV and most other audio and video files." : "MP3, WAV, FLAC, OGG and Opus. Video and M4A need ffmpeg on the server.";
+      $("#search-formats").title = all.sort().join(", ");
       $("#upload-limit").textContent = `up to ${info.limits.max_upload_mb} MB per file`;
       const folder = $("#folder-panel");
       const allowed = info.features.directory_indexing;
       $("#dir-btn").disabled = !allowed; $("#dir-input").disabled = !allowed;
       $("#folder-help").textContent = allowed
-        ? (info.features.index_roots.length ? `Allowed roots: ${info.features.index_roots.join(", ")}` : "Index every supported file below a directory on the server.")
-        : "Directory indexing is disabled on this server (set AUDIOFP_INDEX_ROOTS or AUDIOFP_ALLOW_DIRECTORY_INDEXING). Use uploads instead.";
+        ? (info.features.index_roots.length ? `A folder inside ${info.features.index_roots.join(" or ")}.` : "The files stay where they are.")
+        : "Turned off on this server. Set AUDIOFP_INDEX_ROOTS to allow it.";
       folder.classList.toggle("disabled", !allowed);
       if (!this.defaultsApplied) { search.applyDefaults(info.defaults); this.defaultsApplied = true; }
     },
@@ -267,7 +273,7 @@
       $("#search-clear").onclick = () => this.setFile(null);
       $("#search-btn").onclick = () => this.run();
       $("#adv-toggle").onclick = () => { const p = $("#adv-panel"); const open = p.classList.toggle("hidden"); $("#adv-toggle").setAttribute("aria-expanded", String(!open)); };
-      $("#adv-reset").onclick = () => { this.applyDefaults(system.info && system.info.defaults, true); toast("Thresholds reset to server defaults", "ok"); };
+      $("#adv-reset").onclick = () => { this.applyDefaults(system.info && system.info.defaults, true); toast("Back to the defaults", "ok"); };
       $$("input[name='mode']").forEach((r) => (r.onchange = () => this.modeChanged()));
       $("#record-btn").onclick = (e) => { e.stopPropagation(); if (this.recorder) this.stopRecording(true); else this.startRecording(); };
       $("#rec-stop").onclick = () => this.stopRecording(true);
@@ -278,37 +284,42 @@
         if (el && el.closest("input, select, textarea, button, a, [role='button'], .modal, .drawer")) return;
         this.run();
       });
-      ["#opt-topk", "#opt-minconf", "#opt-minaligned", "#opt-minratio"].forEach((s) => { $(s).onchange = () => this.saveOptions(); $(s).oninput = () => this.saveOptions(); });
+      ["#opt-topk", "#opt-minconf", "#opt-minscore"].forEach((s) => { $(s).onchange = () => this.saveOptions(); $(s).oninput = () => this.saveOptions(); });
       const saved = prefs.get("searchOptions");
       if (saved) { if (saved.mode) $(`input[name='mode'][value='${saved.mode}']`).checked = true; if (saved.top_k) $("#opt-topk").value = saved.top_k; }
       this.modeChanged();
     },
     modeChanged() {
       const mode = $("input[name='mode']:checked").value;
-      $("#mode-hint").textContent = mode === "identify"
-        ? "The best match per track, for when you want to know what a clip is. Works with 3-second snippets, even noisy ones."
-        : "Every place the query and a track overlap. Index short patterns (a jingle, a disclaimer) and search with a long recording, or the other way round.";
+      const identify = mode === "identify";
+      $("#mode-hint").textContent = identify
+        ? "Which recording does this clip come from, and where in it?"
+        : "Where does this sound turn up? Search with a call to see which prompts it contains, or with a prompt to see which calls contain it.";
+      $("#dz-title").textContent = identify ? "Drop a clip here" : "Drop a call or a pattern here";
+      $("#dz-sub").textContent = identify ? "Three to five seconds is usually enough, even from a noisy phone line." : "A long recording works as well as a short sound.";
       this.saveOptions();
     },
     saveOptions() {
-      prefs.set("searchOptions", { mode: $("input[name='mode']:checked").value, top_k: $("#opt-topk").value, min_confidence: $("#opt-minconf").value, min_aligned_hashes: $("#opt-minaligned").value, min_peak_ratio: $("#opt-minratio").value });
+      prefs.set("searchOptions", { mode: $("input[name='mode']:checked").value, top_k: $("#opt-topk").value, min_confidence: $("#opt-minconf").value, min_score: $("#opt-minscore").value });
     },
     applyDefaults(defaults, force = false) {
       if (!defaults) return;
       const saved = prefs.get("searchOptions") || {};
       const set = (sel, key) => { const el = $(sel); if (force || !saved[key]) el.value = defaults[key]; else el.value = saved[key]; };
-      set("#opt-minconf", "min_confidence"); set("#opt-minaligned", "min_aligned_hashes"); set("#opt-minratio", "min_peak_ratio");
+      set("#opt-minconf", "min_confidence"); set("#opt-minscore", "min_score");
       if (force) { $("#opt-topk").value = String(defaults.top_k); $(`input[name='mode'][value='${defaults.mode}']`).checked = true; this.modeChanged(); }
     },
     setFile(file) {
       this.file = file;
       $("#search-bar").classList.toggle("hidden", !file);
+      $("#search-zone").classList.toggle("compact", !!file);
       $("#search-results").innerHTML = "";
       if (file) {
         $("#search-fname").textContent = file.name;
-        $("#search-fmeta").textContent = `${fmt.size(file.size)}${file.type ? ", " + file.type : ""}`;
+        $("#search-fmeta").textContent = fmt.size(file.size);
+        $("#dz-title").textContent = "Search with another file";
         $("#search-btn").focus();
-      }
+      } else this.modeChanged();
     },
     async run() {
       const file = this.file;
@@ -317,12 +328,12 @@
       if (this.player) { this.player.pause(); this.player = null; }
       const btn = $("#search-btn"); const original = btn.innerHTML;
       btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Searching';
-      $("#search-results").innerHTML = '<div class="skeleton" style="height:120px"></div>';
+      $("#search-results").innerHTML = '<div class="skeleton" style="height:120px;margin-top:34px"></div>';
       const fd = new FormData();
       fd.append("audio", file, file.name);
       fd.append("mode", $("input[name='mode']:checked").value);
       fd.append("top_k", $("#opt-topk").value);
-      const optional = { min_confidence: "#opt-minconf", min_aligned_hashes: "#opt-minaligned", min_peak_ratio: "#opt-minratio" };
+      const optional = { min_confidence: "#opt-minconf", min_score: "#opt-minscore", tag: "#opt-tag" };
       for (const [k, sel] of Object.entries(optional)) { const v = $(sel).value; if (v !== "") fd.append(k, v); }
       try {
         const data = await api.post("/search", { body: fd });
@@ -335,7 +346,7 @@
     },
     renderError(e) {
       let hint = "";
-      if (e.code === "ffmpeg_not_found") hint = "Install ffmpeg on the server to search with video or M4A/AAC files, or convert the clip to WAV/MP3/FLAC first.";
+      if (e.code === "ffmpeg_not_found") hint = "Install ffmpeg on the server to search with video or M4A files, or convert the clip to WAV or MP3 first.";
       else if (e.code === "audio_decode_error") hint = "The file could not be decoded. Try exporting it again, and check that it isn't empty.";
       else if (e.code === "payload_too_large") hint = "Trim the clip. A few seconds is enough to identify it.";
       $("#search-results").innerHTML = `<div class="notice err"><b>${esc(e.message)}</b>${hint ? `<br>${esc(hint)}` : ""}${e.requestId ? `<br><small class="mono">request ${esc(e.requestId)}</small>` : ""}</div>`;
@@ -343,65 +354,67 @@
     render(data) {
       const el = $("#search-results");
       const q = data.query;
-      const meta = `<div class="results-meta">
-          <span class="badge">${esc(fmt.sec(q.duration_sec))} clip</span>
-          <span class="badge">${fmt.num(q.num_hashes)} hashes</span>
-          <span class="badge">${Math.round(data.processing_time_ms)} ms</span>
-          <span class="badge">${esc(data.mode)}</span>
-          <button class="btn btn-ghost btn-sm" id="copy-json" type="button">Copy JSON</button>
-        </div>`;
-      let html = `<div class="results-header"><h2>${data.found ? `${data.matches.length} match${data.matches.length === 1 ? "" : "es"}` : "No match"}</h2>${meta}</div>`;
+      const meta = `<div class="results-meta"><span>${esc(fmt.dur(q.duration_sec))} of audio, searched in ${Math.round(data.processing_time_ms)} ms</span>
+          <button class="btn btn-sm" id="copy-json" type="button">Copy as JSON</button></div>`;
+      const title = !data.found ? "No match" : data.mode === "identify" ? "Found" : `Found ${data.matches.length} track${data.matches.length === 1 ? "" : "s"}`;
+      let html = `<div class="results-header"><h2>${title}</h2>${meta}</div>`;
       if (q.truncated) html += `<div class="notice warn">Only the first ${fmt.dur(q.duration_sec)} of the file were analysed (server limit AUDIOFP_MAX_QUERY_SECONDS).</div>`;
       if (!data.found) {
-        html += `<div class="no-results"><div class="big">${ICON.search}</div><h3>Nothing above the thresholds</h3>
-          <p>Nothing in the library lined up with this clip well enough (min confidence ${data.thresholds.min_confidence}, min aligned ${data.thresholds.min_aligned_hashes}, min peak ratio ${data.thresholds.min_peak_ratio}).</p>
-          <ul><li>Try a longer or cleaner clip. Something like 5 to 10 seconds helps with noisy audio.</li><li>Check the track is actually in the library.</li><li>Lower the thresholds (the Thresholds button above) if you expect weak matches.</li></ul></div>`;
+        html += `<div class="no-results"><p>Nothing in the library matches this audio with a score of ${data.thresholds.min_score} or more.</p>
+          <ul><li>Is the recording in the library? AudioFP finds the same recording again, not another take of the same words or song.</li><li>Try a longer clip. Ten seconds helps when it is noisy.</li><li>Lower the score under Options if you expect a weak match.</li></ul></div>`;
       } else {
-        data.matches.forEach((m, i) => (html += this.matchCard(m, i === 0, data)));
+        if (data.mode === "occurrences") html += this.overview(data);
+        data.matches.forEach((m) => (html += this.matchCard(m, data)));
       }
       el.innerHTML = html;
       $("#copy-json").onclick = () => copyText(JSON.stringify(data, null, 2), "Result JSON copied");
       $$(".tl-seg, .occ-chip", el).forEach((seg) => {
-        const go = () => this.playAt(seg.dataset.track, parseFloat(seg.dataset.seek), seg.closest(".match-card"));
-        seg.onclick = go;
-        seg.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); go(); } };
+        seg.onclick = () => this.playAt(seg.dataset.track, parseFloat(seg.dataset.seek), seg.closest(".match-card, .overview"));
       });
       $$("[data-play]", el).forEach((b) => (b.onclick = () => this.playAt(b.dataset.play, parseFloat(b.dataset.seek || "0"), b.closest(".match-card"))));
       $$("[data-open-track]", el).forEach((b) => (b.onclick = () => library.openDrawer(b.dataset.openTrack)));
     },
-    matchCard(m, best, data) {
-      const name = m.display_name || m.title || m.filename || "Untitled";
-      const quality = m.quality || "weak";
-      const qualityHelp = { strong: "High confidence and a very sharp alignment spike.", likely: "Clear alignment. Check it by listening if it matters.", weak: "Above the thresholds, but not by much. Could be a partial or noisy match." }[quality];
-      const negative = m.offset_sec < 0;
-      const qdur = data.query.duration_sec;
-      // up to two timelines: where the query audio sits in the track (positive offsets), and where track audio sits in the query
-      const trackSegs = m.occurrences.map((o) => ({ start: o.track_start_sec, end: o.track_end_sec, q: o.quality, seek: o.track_start_sec, label: `${fmt.sec(o.track_start_sec)} to ${fmt.sec(o.track_end_sec)}` }));
-      const querySegs = m.occurrences.map((o) => ({ start: o.query_start_sec, end: o.query_end_sec, q: o.quality, seek: o.track_start_sec, label: `${fmt.sec(o.query_start_sec)} to ${fmt.sec(o.query_end_sec)}` }));
-      const tl = (title, segs, total, subtitle) => `<div class="timeline"><div class="tl-label"><b>${esc(title)}</b><span>${esc(subtitle)}</span></div>
-        <div class="tl-bar"><div class="tl-ticks"></div>${segs.map((s) => `<div class="tl-seg ${s.q}" data-track="${esc(m.track_id)}" data-seek="${s.seek}" style="left:${(100 * s.start / Math.max(total, 0.001)).toFixed(2)}%;width:${Math.max(0.6, 100 * (s.end - s.start) / Math.max(total, 0.001)).toFixed(2)}%" title="${esc(s.label)}, click to play from here" role="button" tabindex="0"></div>`).join("")}</div></div>`;
-      let timelines = "";
-      if (m.duration) timelines += tl("In the track", trackSegs, m.duration, `${name}, ${fmt.dur(m.duration)}`);
-      if (negative || data.mode === "occurrences") timelines += tl("In your query", querySegs, qdur, `${data.query.filename || "query"}, ${fmt.dur(qdur)}`);
-      const occChips = m.occurrences.length > 1 ? `<div class="occ-list">${m.occurrences.map((o) => `<span class="occ-chip" role="button" tabindex="0" data-track="${esc(m.track_id)}" data-seek="${o.track_start_sec}" title="click to play from here"><span class="badge ${o.quality}">${esc(o.quality)}</span>${o.offset_sec < 0 ? `in query at ${fmt.sec(o.query_offset_sec)}` : `in track at ${fmt.sec(o.track_start_sec)}`}, ${o.aligned_hashes} aligned</span>`).join("")}</div>` : "";
-      const where = negative
-        ? `Track audio found in your query at <b>${fmt.sec(m.query_offset_sec)}</b>`
-        : `Clip starts at <b>${fmt.sec(m.track_offset_sec)}</b> in the track`;
-      return `<article class="match-card ${best ? "best" : ""}">
-        <div class="match-main">
-          <div class="match-title">${best ? `<span class="badge tag">★ best</span>` : ""}${esc(name)}<span class="badge ${quality}" title="${esc(qualityHelp)}">${esc(quality)}</span></div>
+    /* A strip of time with a block for every place where something was found. */
+    bar(m, segs, total) {
+      const pct = (x) => (100 * Math.min(1, Math.max(0, x / Math.max(total, 0.001)))).toFixed(2);
+      return `<div class="tl-bar">${segs.map((s) => `<button type="button" class="tl-seg ${s.q}" data-track="${esc(m.track_id)}" data-seek="${s.seek}" style="left:${pct(s.start)}%;width:${pct(s.end - s.start)}%" title="${fmt.dur(s.start)} to ${fmt.dur(s.end)}, play" aria-label="${esc(m.display_name)}, ${fmt.dur(s.start)} to ${fmt.dur(s.end)}, play"></button>`).join("")}</div>`;
+    },
+    scale(total) { return `<div class="tl-scale" aria-hidden="true">${[0, 0.25, 0.5, 0.75, 1].map((x) => `<span>${fmt.dur(total * x)}</span>`).join("")}</div>`; },
+    segments(m, side) { return m.occurrences.map((o) => ({ start: o[side + "_start_sec"], end: o[side + "_end_sec"], q: o.quality, seek: o.track_start_sec })); },
+    /* Everything that was found in one long recording, on the same time line. */
+    overview(data) {
+      const total = data.query.duration_sec;
+      const inside = data.matches.filter((m) => m.duration && m.duration < total);
+      if (inside.length < 2) return "";
+      const rows = inside.map((m) => `<div class="ov-row"><span class="ov-name" title="${esc(m.display_name)}">${esc(m.display_name)}</span>${this.bar(m, this.segments(m, "query"), total)}<span class="ov-count">${m.occurrences.length} x</span></div>`).join("");
+      return `<section class="overview"><h3>What is in ${esc(data.query.filename || "this recording")}</h3>${rows}<div class="ov-row"><span></span>${this.scale(total)}<span></span></div></section>`;
+    },
+    matchCard(m, data) {
+      const name = m.display_name || "Untitled", total = data.query.duration_sec, n = m.occurrences.length;
+      const help = { strong: "There is no real doubt about this one.", likely: "Clear, but listen to it if it matters.", weak: "Just enough evidence. It may be a very short or damaged copy, or a coincidence." }[m.quality];
+      const patternInQuery = data.mode === "occurrences" && m.duration && m.duration < total;
+      const where = n > 1 ? `Found <b>${n} times</b>` : patternInQuery
+        ? `At <b>${fmt.dur(m.query_start_sec)}</b> in ${esc(data.query.filename || "your file")}`
+        : `At <b>${fmt.dur(m.track_start_sec)}</b> in this track`;
+      const label = (text, right) => `<div class="tl-label"><b>${text}</b><span>${esc(right)}</span></div>`;
+      const longer = patternInQuery
+        ? `<div class="timeline">${label("Your file", data.query.filename || "")}${this.bar(m, this.segments(m, "query"), total)}${this.scale(total)}</div>`
+        : m.duration ? `<div class="timeline">${label("The track", m.filename)}${this.bar(m, this.segments(m, "track"), m.duration)}${this.scale(m.duration)}</div>` : "";
+      const side = patternInQuery ? "query" : "track";
+      const times = [...m.occurrences].sort((a, b) => a[side + "_start_sec"] - b[side + "_start_sec"]);
+      const chips = n > 1 ? `<div class="occ-list">${times.map((o) => `<button type="button" class="occ-chip ${o.quality}" data-track="${esc(m.track_id)}" data-seek="${o.track_start_sec}" title="${o.quality}, score ${o.score}">${fmt.dur(o[side + "_start_sec"])}</button>`).join("")}</div>` : "";
+      return `<article class="match-card">
+        <div>
+          <div class="match-title">${esc(name)}<span class="badge ${m.quality}" title="${esc(help)}">${m.quality} match</span></div>
           ${m.artist ? `<div class="match-artist">${esc(m.artist)}</div>` : ""}
-          <div class="match-explain">${where}, <b>${m.aligned_hashes}</b> aligned hashes, peak ratio <b>${m.peak_ratio}</b>${m.occurrences.length > 1 ? `, <b>${m.occurrences.length}</b> occurrences` : ""}</div>
+          <div class="match-explain">${where}. Score ${Math.round(m.score)}, ${fmt.pct(m.confidence)} of the audio agrees.</div>
           ${m.tags && m.tags.length ? `<div class="match-tags">${m.tags.map((t) => `<span class="badge tag">${esc(t)}</span>`).join("")}</div>` : ""}
         </div>
-        <div class="match-score"><div class="score-big">${fmt.pct(m.confidence)}</div><div class="score-label">confidence</div><div class="match-explain">${esc(fmt.ext(m.filename))}${m.duration ? ", " + fmt.dur(m.duration) : ""}</div></div>
-        ${timelines}${occChips}
-        <div class="match-footer">
-          <button class="play-btn" data-play="${esc(m.track_id)}" data-seek="${negative ? m.track_start_sec : m.track_offset_sec}" title="Play from the matched position">${ICON.play}</button>
-          <span class="muted">Play from match</span>
-          <span class="spacer"></span>
-          <button class="btn btn-ghost btn-sm" data-open-track="${esc(m.track_id)}" type="button">Details</button>
+        <div class="match-actions">
+          <button class="btn btn-sm" data-play="${esc(m.track_id)}" data-seek="${m.track_start_sec}" type="button">${ICON.play}Play</button>
+          <button class="btn btn-sm" data-open-track="${esc(m.track_id)}" type="button">Details</button>
         </div>
+        ${longer}${chips}
       </article>`;
     },
     async playAt(trackId, seek, card) {
@@ -409,8 +422,9 @@
       let holder = card.querySelector(".inline-player");
       if (!holder) { holder = document.createElement("div"); holder.className = "inline-player"; card.appendChild(holder); }
       let audio = holder.querySelector("audio");
+      if (audio && audio.dataset.track !== trackId) { audio.remove(); audio = null; }
       if (!audio) {
-        audio = document.createElement("audio"); audio.controls = true; audio.preload = "metadata";
+        audio = document.createElement("audio"); audio.controls = true; audio.preload = "metadata"; audio.dataset.track = trackId;
         try { audio.src = await api.streamUrl(trackId); } catch (e) { return showError("Cannot play", e); }
         audio.onerror = () => toast("Could not play this track. The original file may have been removed from disk.", "err");
         holder.appendChild(audio);
@@ -422,15 +436,15 @@
       if (audio.readyState >= 1) go(); else audio.addEventListener("loadedmetadata", go, { once: true });
     },
     remember(data, file) {
-      this.recent.unshift({ name: file.name, at: Date.now(), found: data.found, top: data.found ? (data.matches[0].display_name || data.matches[0].filename) : null, conf: data.found ? data.matches[0].confidence : null, mode: data.mode });
+      this.recent.unshift({ name: file.name, at: Date.now(), found: data.found, top: data.found ? data.matches[0].display_name + (data.matches.length > 1 ? ` and ${data.matches.length - 1} more` : "") : null });
       this.recent = this.recent.slice(0, 8);
       $("#recent-searches").classList.remove("hidden");
-      $("#recent-list").innerHTML = this.recent.map((r) => `<div class="recent-item"><span class="name" title="${esc(r.name)}">${esc(r.name)}</span><span class="badge">${esc(r.mode)}</span>${r.found ? `<span class="badge ok">${esc(r.top)}, ${fmt.pct(r.conf)}</span>` : `<span class="badge">no match</span>`}<span class="muted">${new Date(r.at).toLocaleTimeString()}</span></div>`).join("");
+      $("#recent-list").innerHTML = this.recent.map((r) => `<div class="recent-item"><span class="name" title="${esc(r.name)}">${esc(r.name)}</span><span>${r.found ? esc(r.top) : "no match"}</span><span class="muted">${new Date(r.at).toLocaleTimeString()}</span></div>`).join("");
     },
     /* --- microphone recording --- */
     async startRecording() {
       if (this.recorder) return;
-      if (!window.isSecureContext) return toast("Microphone recording needs a secure context. Open the app over https:// or at http://localhost.", "warn", { duration: 8000 });
+      if (!window.isSecureContext) return toast("Browsers only allow the microphone over https:// or at http://localhost.", "warn", { duration: 8000 });
       if (!navigator.mediaDevices || !window.MediaRecorder) return toast("Recording is not supported in this browser.", "warn");
       const candidates = ["audio/ogg;codecs=opus", "audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
       const mime = candidates.find((c) => MediaRecorder.isTypeSupported(c));
@@ -476,7 +490,7 @@
     const zone = $(zoneSel), input = $(inputSel);
     const open = () => input.click();
     zone.addEventListener("click", (e) => { if (!e.target.closest("button")) open(); });
-    zone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+    zone.addEventListener("keydown", (e) => { if (e.target !== zone) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
     zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("hover"); });
     zone.addEventListener("dragleave", () => zone.classList.remove("hover"));
     zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("hover"); const files = [...e.dataTransfer.files]; if (files.length) onFiles(files); });
@@ -490,8 +504,7 @@
       dropZone("#lib-zone", "#lib-input", (files) => this.enqueue(files));
       $("#dir-form").onsubmit = (e) => { e.preventDefault(); this.indexDirectory(); };
       $("#lib-search").oninput = () => { clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => { this.page = 1; this.load(); }, 300); };
-      ["#lib-sort", "#lib-type", "#lib-perpage"].forEach((s) => ($(s).onchange = () => { this.page = 1; this.savePrefs(); this.load(); }));
-      $("#lib-refresh").onclick = () => this.load();
+      ["#lib-sort", "#lib-type", "#lib-tag", "#lib-perpage"].forEach((s) => ($(s).onchange = () => { this.page = 1; this.savePrefs(); this.load(); }));
       $("#lib-select").onclick = () => this.toggleSelect();
       $("#bulk-cancel").onclick = () => this.toggleSelect(false);
       $("#bulk-all").onclick = () => { this.items.forEach((t) => this.selected.add(t.track_id)); this.renderGrid(); };
@@ -512,38 +525,41 @@
       const params = new URLSearchParams({ page: this.page, per_page: $("#lib-perpage").value, sort, order });
       const q = $("#lib-search").value.trim(); if (q) params.set("q", q);
       const type = $("#lib-type").value; if (type) params.set("source_type", type);
+      const tag = $("#lib-tag").value; if (tag) params.set("tag", tag);
       if (!silent && !this.items.length) $("#track-grid").innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
       try {
         const data = await api.get("/tracks?" + params.toString());
         if (data.page > data.pages && data.total > 0) { this.page = data.pages; return this.load({ silent }); }  // happens after deleting the last item on the last page
         this.items = data.items; this.total = data.total; this.pages = data.pages; this.page = data.page;
-        $("#lib-summary").textContent = data.total ? `${data.total} track${data.total === 1 ? "" : "s"}${q ? ` matching "${q}"` : ""}, page ${data.page} of ${data.pages}` : (q ? `Nothing matches "${q}"` : "");
+        $("#lib-summary").textContent = data.total ? `${data.total} track${data.total === 1 ? "" : "s"}${q ? ` matching "${q}"` : ""}, page ${data.page} of ${data.pages}` : "";
         this.renderGrid(); this.renderPager();
       } catch (e) {
         showError("Could not load the library", e);
-        $("#track-grid").innerHTML = `<div class="empty-state"><h3>Could not load the library</h3><p>${esc(e.message)}</p><p><button class="btn btn-ghost btn-sm" id="lib-retry" type="button">Retry</button></p></div>`;
+        $("#track-grid").innerHTML = `<div class="empty-state"><h3>Could not load the library</h3><p>${esc(e.message)}</p><p><button class="btn btn-sm" id="lib-retry" type="button">Retry</button></p></div>`;
         $("#lib-retry").onclick = () => this.load();
       }
     },
-    art(seed) {
-      let h = 5381; for (const ch of seed || "x") h = ((h << 5) + h) ^ ch.charCodeAt(0); h >>>= 0;
-      const hue = h % 360, bars = Array.from({ length: 16 }, (_, i) => 20 + ((h * (i + 7) * 2654435761) >>> 0) % 70);
-      return { style: `background:linear-gradient(135deg,hsl(${hue},55%,32%),hsl(${(hue + 40) % 360},70%,48%))`, bars: bars.map((b) => `<i style="height:${b}%"></i>`).join("") };
-    },
     renderGrid() {
       const grid = $("#track-grid");
+      grid.classList.toggle("selecting", this.selecting);
       if (!this.items.length) {
-        grid.innerHTML = `<div class="empty-state"><h3>${$("#lib-search").value ? "No tracks match your search" : "Your library is empty"}</h3><p>${$("#lib-search").value ? "Try another term or clear the filter." : "Upload files above, index a folder on the server, or run <code>audiofp index &lt;folder&gt;</code> from a terminal."}</p></div>`;
+        const filtered = $("#lib-search").value || $("#lib-tag").value || $("#lib-type").value;
+        grid.innerHTML = filtered
+          ? '<div class="empty-state"><h3>Nothing matches</h3><p>Try another word, or remove the filters.</p></div>'
+          : '<div class="empty-state"><h3>The library is empty</h3><p>Add files above, or run <code>audiofp index FOLDER</code> on the server. <code>audiofp demo FOLDER</code> writes some recordings to try things with.</p></div>';
         return;
       }
       grid.innerHTML = this.items.map((t) => {
-        const name = t.title || t.filename || t.track_id, a = this.art(name);
+        const name = t.title || t.filename || t.track_id;
         return `<article class="track-card ${this.selected.has(t.track_id) ? "selected" : ""}" data-id="${esc(t.track_id)}" tabindex="0" aria-label="${esc(name)}">
           ${this.selecting ? `<input type="checkbox" class="track-check" ${this.selected.has(t.track_id) ? "checked" : ""} aria-label="Select ${esc(name)}" />` : ""}
-          <div class="track-art" style="${a.style}">${a.bars}</div>
-          <div class="track-body"><div class="track-title" title="${esc(name)}">${esc(name)}</div>${t.artist ? `<div class="track-artist">${esc(t.artist)}</div>` : ""}
-            <div class="track-meta">${t.source_type === "video" ? '<span class="badge video">video</span>' : ""}<span class="badge">${fmt.dur(t.duration)}</span><span class="badge">${fmt.num(t.num_hashes)} fp</span>${t.filename ? `<span class="badge">${esc(fmt.ext(t.filename))}</span>` : ""}${(t.tags || []).slice(0, 2).map((x) => `<span class="badge tag">${esc(x)}</span>`).join("")}</div></div>
-          <div class="track-footer"><button class="play-btn" data-play title="Play">${ICON.play}</button><span class="spacer" style="flex:1"></span><button class="icon-btn" data-del title="Delete">${ICON.trash}</button></div>
+          <button class="play-btn" data-play type="button" title="Play" aria-label="Play ${esc(name)}">${ICON.play}</button>
+          <div><div class="track-title" title="${esc(t.filename || name)}">${esc(name)}</div>${t.artist ? `<div class="track-artist">${esc(t.artist)}</div>` : ""}</div>
+          <div class="track-tags">${(t.tags || []).slice(0, 3).map((x) => `<button type="button" class="badge tag" data-tag="${esc(x)}" title="Show only ${esc(x)}">${esc(x)}</button>`).join("")}</div>
+          <div class="track-num">${fmt.dur(t.duration)}</div>
+          <div class="track-num opt" title="Fingerprints">${fmt.num(t.num_hashes)} fp</div>
+          <div class="track-num opt">${esc(fmt.ext(t.filename))}</div>
+          <button class="icon-btn" data-del type="button" title="Delete" aria-label="Delete ${esc(name)}" data-admin>${ICON.trash}</button>
         </article>`;
       }).join("");
       $$(".track-card", grid).forEach((card) => {
@@ -551,6 +567,9 @@
         card.onclick = (e) => {
           if (e.target.closest("[data-play]")) return this.togglePlay(id, e.target.closest("[data-play]"), card);
           if (e.target.closest("[data-del]")) return this.deleteTrack(id);
+          if (e.target.closest("audio")) return;
+          const tag = e.target.closest("[data-tag]");
+          if (tag && !this.selecting) { $("#lib-tag").value = tag.dataset.tag; this.page = 1; return this.load(); }
           if (this.selecting || e.target.classList.contains("track-check")) { this.toggleSelected(id); return; }
           this.openDrawer(id);
         };
@@ -560,7 +579,7 @@
     renderPager() {
       const el = $("#lib-pager"); el.innerHTML = "";
       if (this.pages <= 1) return;
-      const btn = (label, page, cls = "") => { const b = document.createElement("button"); b.className = `btn btn-ghost btn-sm ${cls}`; b.textContent = label; b.disabled = page < 1 || page > this.pages; b.onclick = () => { this.page = page; this.load(); window.scrollTo({ top: 0, behavior: "smooth" }); }; el.appendChild(b); };
+      const btn = (label, page, cls = "") => { const b = document.createElement("button"); b.className = `btn btn-sm ${cls}`; b.textContent = label; b.disabled = page < 1 || page > this.pages; b.onclick = () => { this.page = page; this.load(); window.scrollTo({ top: 0, behavior: "smooth" }); }; el.appendChild(b); };
       btn("‹", this.page - 1);
       const pages = new Set([1, this.pages, this.page - 1, this.page, this.page + 1].filter((p) => p >= 1 && p <= this.pages));
       let last = 0;
@@ -591,10 +610,10 @@
       if (this.player) { this.player.audio.pause(); this.player.audio.remove(); this.player.btn.innerHTML = ICON.play; this.player.btn.classList.remove("playing"); }
       let src;
       try { src = await api.streamUrl(id); } catch (e) { return showError("Cannot play", e); }
-      const audio = document.createElement("audio"); audio.controls = true; audio.src = src; audio.style.width = "100%"; audio.style.marginTop = "6px";
+      const audio = document.createElement("audio"); audio.controls = true; audio.src = src;
       audio.onerror = () => { toast("Cannot play: the original file is no longer on disk.", "err"); btn.innerHTML = ICON.play; btn.classList.remove("playing"); };
       audio.onended = () => { btn.innerHTML = ICON.play; btn.classList.remove("playing"); };
-      card.querySelector(".track-body").appendChild(audio);
+      card.appendChild(audio);
       audio.play().catch(() => {});
       btn.innerHTML = ICON.stop; btn.classList.add("playing");
       this.player = { audio, btn };
@@ -607,32 +626,31 @@
       body.innerHTML = '<div class="skeleton" style="height:90px"></div>';
       try {
         const t = await api.get(`/tracks/${encodeURIComponent(id)}`);
-        const name = t.title || t.filename || t.track_id, a = this.art(name);
+        const name = t.title || t.filename || t.track_id;
         const streamSrc = t.file_exists ? await api.streamUrl(t.track_id) : "";
         $("#drawer-title").textContent = name;
         body.innerHTML = `
-          <div class="drawer-art" style="${a.style}">${a.bars}</div>
-          <audio controls preload="none" src="${esc(streamSrc)}" style="width:100%"></audio>
-          ${t.file_exists ? "" : '<div class="notice warn">The original file is no longer on disk. Search still works, but playback will not.</div>'}
-          <form id="track-edit" class="form-grid">
+          ${t.file_exists ? `<audio controls preload="none" src="${esc(streamSrc)}"></audio>` : ""}
+          ${t.file_exists ? "" : '<div class="notice warn">The original file is gone from the disk. It is still found by searches, but it cannot be played.</div>'}
+          <form id="track-edit" class="form-grid" data-admin>
             <label class="field">Title<input name="title" value="${esc(t.title)}" /></label>
             <label class="field">Artist / speaker<input name="artist" value="${esc(t.artist)}" /></label>
-            <label class="field" style="grid-column:1/-1">Tags<input name="tags" value="${esc((t.tags || []).join(", "))}" placeholder="comma, separated" /></label>
+            <label class="field wide">Tags<input name="tags" value="${esc((t.tags || []).join(", "))}" placeholder="separated by commas" /></label>
             <div class="row gap-2"><button class="btn btn-primary btn-sm" type="submit">Save</button><span class="muted" id="edit-status"></span></div>
           </form>
           <dl class="kv">
             <dt>Duration</dt><dd>${fmt.dur(t.duration)}</dd>
             <dt>Fingerprints</dt><dd>${(t.num_hashes || 0).toLocaleString()} hashes, ${(t.num_peaks || 0).toLocaleString()} peaks</dd>
             <dt>File</dt><dd>${esc(t.filename)}, ${fmt.size(t.file_size)}, ${esc(t.source_type)}</dd>
-            <dt>Path</dt><dd>${esc(t.filepath || "-")}</dd>
+            ${t.filepath ? `<dt>Path</dt><dd>${esc(t.filepath)}</dd>` : ""}
             <dt>Indexed</dt><dd>${fmt.date(t.indexed_at)} (${esc(t.metadata && t.metadata.source || "?")})</dd>
             <dt>Content hash</dt><dd>${esc(t.content_hash || "-")}</dd>
-            <dt>Track id</dt><dd>${esc(t.track_id)} <button class="btn btn-ghost btn-sm" id="copy-id" type="button">copy</button></dd>
+            <dt>Track id</dt><dd>${esc(t.track_id)} <button class="btn btn-sm" id="copy-id" type="button">copy</button></dd>
             ${Object.keys(t.metadata || {}).filter((k) => k !== "source").map((k) => `<dt>${esc(k)}</dt><dd>${esc(JSON.stringify(t.metadata[k]))}</dd>`).join("")}
           </dl>
-          <div class="row gap-2 wrap">
+          <div class="row gap-2 wrap" data-admin>
             <button class="btn btn-danger btn-sm" id="drawer-delete" type="button">Delete track</button>
-            ${t.file_exists && t.metadata && t.metadata.source === "upload" ? '<button class="btn btn-danger btn-sm" id="drawer-delete-file" type="button">Delete track + file</button>' : ""}
+            ${t.file_exists && t.metadata && t.metadata.source === "upload" ? '<button class="btn btn-danger btn-sm" id="drawer-delete-file" type="button">Delete track and file</button>' : ""}
           </div>`;
         $("#copy-id").onclick = () => copyText(t.track_id, "Track id copied");
         $("#drawer-delete").onclick = () => this.deleteTrack(t.track_id);
@@ -699,7 +717,7 @@
       } catch (e) { item.status = "error"; item.message = e.message; this.renderQueueItem(item); toast(`${item.file.name} failed: ${e.message}`, "err", { duration: 9000 }); }
     },
     async indexDirectory() {
-      const path = $("#dir-input").value.trim(); if (!path) return toast("Enter a directory path on the server", "warn");
+      const path = $("#dir-input").value.trim(); if (!path) return toast("Enter the path of a folder on the server", "warn");
       const btn = $("#dir-btn"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
       try {
         const res = await api.post("/tracks/index-directory", { json: { directory_path: path, recursive: $("#dir-recursive").checked, tags: $("#upload-tags").value.trim() } });
@@ -707,7 +725,7 @@
         $("#dir-input").value = "";
         router.go("activity");
       } catch (e) { showError("Could not start indexing", e); }
-      finally { btn.disabled = false; btn.textContent = "Index"; }
+      finally { btn.disabled = false; btn.textContent = "Add"; }
     },
   };
 
@@ -716,7 +734,6 @@
     timer: null,
     init() {
       $("#jobs-filter").onchange = () => this.load();
-      $("#jobs-refresh").onclick = () => this.load();
     },
     async load() {
       clearTimeout(this.timer);
@@ -728,13 +745,13 @@
         if (router.current === "activity") this.timer = setTimeout(() => this.load(), data.active ? 1500 : 10000);
       } catch (e) {
         showError("Could not load jobs", e);
-        $("#jobs-list").innerHTML = `<div class="empty-state"><h3>Could not load jobs</h3><p>${esc(e.message)}</p><p><button class="btn btn-ghost btn-sm" id="jobs-retry" type="button">Retry</button></p></div>`;
+        $("#jobs-list").innerHTML = `<div class="empty-state"><h3>Could not load jobs</h3><p>${esc(e.message)}</p><p><button class="btn btn-sm" id="jobs-retry" type="button">Retry</button></p></div>`;
         $("#jobs-retry").onclick = () => this.load();
       }
     },
     render(jobs) {
       const el = $("#jobs-list");
-      if (!jobs.length) { el.innerHTML = '<div class="empty-state"><h3>No jobs yet</h3><p>Upload files or index a folder from the Library view.</p></div>'; return; }
+      if (!jobs.length) { el.innerHTML = '<div class="empty-state"><h3>Nothing here yet</h3><p>Files and folders you add to the library show up here while they are being indexed.</p></div>'; return; }
       const open = new Set($$(".job-errors[open]", el).map((d) => d.dataset.job));
       const focused = document.activeElement && el.contains(document.activeElement) ? document.activeElement.getAttribute("data-cancel") || document.activeElement.getAttribute("data-remove") : null;
       const focusedKind = focused ? (document.activeElement.hasAttribute("data-cancel") ? "data-cancel" : "data-remove") : null;
@@ -756,13 +773,13 @@
         if (j.succeeded) parts.push(`${j.succeeded} indexed`);
         if (j.skipped) parts.push(`${j.skipped} duplicate${j.skipped === 1 ? "" : "s"}`);
         if (j.failed) parts.push(`${j.failed} failed`);
-        if (running && j.eta_sec != null) parts.push(`~${fmt.dur(j.eta_sec)} left`);
-        if (j.rate_per_sec && running) parts.push(`${j.rate_per_sec.toFixed(2)} files/s`);
+        if (running && j.eta_sec != null) parts.push(`about ${fmt.dur(j.eta_sec)} left`);
+        if (j.rate_per_sec && running) parts.push(`${j.rate_per_sec.toFixed(1)} files a second`);
         if (j.current_item && running) parts.push(`now: ${j.current_item}`);
         parts.push(j.finished_at ? `finished ${fmt.ago(j.finished_at)}` : `started ${fmt.ago(j.started_at || j.created_at)}`);
         return `<article class="job-card" data-job="${esc(j.job_id)}">
-          <div class="job-top"><span class="badge">${esc(j.type)}</span><span class="job-name" title="${esc(j.label)}">${esc(j.label)}</span><span class="job-status ${esc(j.status)}">${esc(j.status)}</span>
-            ${running ? `<button class="btn btn-ghost btn-sm" data-cancel="${esc(j.job_id)}" type="button" ${j.cancel_requested ? "disabled" : ""}>${j.cancel_requested ? "Cancelling" : "Cancel"}</button>` : `<button class="icon-btn" data-remove="${esc(j.job_id)}" title="Remove from history" aria-label="Remove from history">×</button>`}
+          <div class="job-top"><span class="job-name" title="${esc(j.label)}">${esc(j.label)}</span><span class="job-status ${esc(j.status)}">${esc(j.status)}</span>
+            ${running ? `<button class="btn btn-sm" data-cancel="${esc(j.job_id)}" type="button" ${j.cancel_requested ? "disabled" : ""}>${j.cancel_requested ? "Cancelling" : "Cancel"}</button>` : `<button class="icon-btn" data-remove="${esc(j.job_id)}" title="Remove from history" aria-label="Remove from history">×</button>`}
           </div>
           <div class="progress-track"><div class="progress-fill ${fill}" style="width:${pct}%"></div></div>
           <div class="job-sub">${parts.map((p) => `<span>${esc(p)}</span>`).join("")}</div>
@@ -808,30 +825,29 @@
       $("#defaults-form").onsubmit = async (e) => {
         e.preventDefault();
         const f = e.target;
-        const payload = { mode: f.mode.value, top_k: Number(f.top_k.value), min_confidence: Number(f.min_confidence.value), min_aligned_hashes: Number(f.min_aligned_hashes.value), min_peak_ratio: Number(f.min_peak_ratio.value) };
+        const payload = { mode: f.mode.value, top_k: Number(f.top_k.value), min_confidence: Number(f.min_confidence.value), min_score: Number(f.min_score.value) };
         try { await api.put("/settings", payload); toast("Server defaults saved", "ok"); system.info = null; await system.refresh(); search.applyDefaults(system.info.defaults, true); }
         catch (err) { showError("Could not save defaults", err); }
       };
-      $("#sys-refresh").onclick = () => { system.info = null; this.load(); };
       this.renderKey();
     },
-    renderKey() { const has = !!api.key(); $("#apikey-status").textContent = has ? "An API key is stored in this browser." : (system.info && system.info.features.auth_required ? "This server requires an API key." : "No API key stored (the server does not require one)."); },
+    renderKey() { const has = !!api.key(); $("#apikey-status").textContent = has ? "A key is saved in this browser." : (system.info && system.info.features.auth_required ? "This server needs an API key." : "This server doesn't need a key."); },
     async load() {
       try {
         if (!system.info) system.info = await api.get("/info");
         const info = system.info, d = await api.get("/settings");
-        const f = $("#defaults-form"); f.mode.value = d.mode; f.top_k.value = d.top_k; f.min_confidence.value = d.min_confidence; f.min_aligned_hashes.value = d.min_aligned_hashes; f.min_peak_ratio.value = d.min_peak_ratio;
+        const f = $("#defaults-form"); f.mode.value = d.mode; f.top_k.value = d.top_k; f.min_confidence.value = d.min_confidence; f.min_score.value = d.min_score;
         f.top_k.max = info.limits.max_top_k;
         const fp = info.fingerprint;
         const rows = [
-          ["Version", info.version], ["Profile", info.profile], ["Storage", info.storage_type],
-          ["ffmpeg", info.ffmpeg.available ? `${info.ffmpeg.version || "available"} (${info.ffmpeg.path})` : "not installed, so no video, M4A or WMA"],
-          ["Native formats", info.formats.native_audio.join(", ")], ["Via ffmpeg", [...info.formats.ffmpeg_audio, ...info.formats.video].join(", ")],
-          ["Upload limit", `${info.limits.max_upload_mb} MB`], ["Max query length", fmt.dur(info.limits.max_query_seconds)],
-          ["Directory indexing", info.features.directory_indexing ? (info.features.index_roots.length ? info.features.index_roots.join(", ") : "any path (development)") : "disabled"],
-          ["Duplicate detection", info.features.dedupe], ["Auth", info.features.auth_required ? "API key required" : "open"],
-          ["Fingerprint", `sr ${fp.sample_rate} Hz, n_fft ${fp.n_fft}, hop ${fp.hop_length}, fan ${fp.fan_value}, neighbourhood ${fp.peak_neighborhood_size}, min amp ${fp.min_amplitude}, time delta ${fp.min_hash_time_delta} to ${fp.max_hash_time_delta}`],
-          ["Signature", `${fp.signature} (algorithm v${fp.algorithm_version})`],
+          ["Version", info.version],
+          ["Storage", info.storage_type],
+          ["ffmpeg", info.ffmpeg.available ? info.ffmpeg.version || "installed" : "not installed, so no video or M4A"],
+          ["Formats", [...info.formats.native_audio, ...(info.ffmpeg.available ? [...info.formats.ffmpeg_audio, ...info.formats.video] : [])].join(", ")],
+          ["Largest upload", `${info.limits.max_upload_mb} MB`],
+          ["Longest search file", fmt.dur(info.limits.max_query_seconds)],
+          ["API key", info.features.auth_required ? "required" : "not required"],
+          ["Fingerprint settings", `${fp.signature}, algorithm version ${fp.algorithm_version}`],
         ];
         $("#sys-info").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
         this.renderKey();

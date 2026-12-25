@@ -1,26 +1,28 @@
 # Security
 
-## Reporting a vulnerability
+## Reporting a problem
 
-Please don't open a public issue for security problems. Email the maintainer (the address is on the GitHub profile of the repository owner) with a description, steps to reproduce and the affected version. You'll get an acknowledgement within a few days. Fixes go out as patch releases and are credited in the changelog unless you'd rather not be named.
+Please don't open a public issue. Write to the address on the [maintainer's GitHub profile](https://github.com/inboxpraveen). Say which version you use and how to reproduce the problem. You will get an answer within a few days.
 
-## What AudioFP protects and what it leaves to you
-
-AudioFP is meant to run inside a trusted network, or behind a reverse proxy that takes care of TLS, authentication and rate limiting. The defaults look like this:
-
-- Every endpoint is open unless `AUDIOFP_API_KEY` is set. Set it for anything other people can reach. The key is compared in constant time.
-- `POST /api/v1/tracks/index-directory` makes the server read files from its own filesystem. In the `production` profile it only works inside the folders listed in `AUDIOFP_INDEX_ROOTS`, and `AUDIOFP_ALLOW_DIRECTORY_INDEXING=false` switches it off completely. In `development` any path is allowed, so never expose a development server.
-- Audio streaming (`/tracks/<id>/audio`) only serves files that were indexed, never arbitrary paths. Deleting files through the API is limited to the upload folder.
-- Uploaded file names are sanitised and stored under random prefixes, and uploads are size-limited by `AUDIOFP_MAX_UPLOAD_MB`.
-- Error responses never include stack traces or server paths. A `request_id` links them to the server log.
-- The UI keeps the API key in the browser's `localStorage`. Put HTTPS in front (through your proxy) so the key isn't sent in clear text.
-- When ffmpeg is installed it decodes untrusted input. Keep it updated, and if you process files from unknown sources use the container image, which runs as a non-root user.
-
-There are no per-user accounts, no rate limiting, no audit trail and no encryption at rest. Put AudioFP behind whatever gateway you already use for those.
-
-## Supported versions
-
-| Version | Supported |
+| Version | Gets fixes |
 |---|---|
-| 2.x | yes |
-| 1.x | no. Upgrade; fingerprints have to be rebuilt |
+| 3.x | yes |
+| 2.x and older | no, please upgrade |
+
+## What AudioFP does
+
+- It doesn't start on a network address without a key. Keys are compared in constant time. A second key can only search and read.
+- Without a key it only serves its own computer. It refuses foreign host names, and changes that come from other websites.
+- The server only indexes folders in `AUDIOFP_INDEX_ROOTS` when it runs in production, and symbolic links can't lead out of them. Only recordings that are in the library can be played. Only files in the upload folder can be deleted.
+- Uploaded files get new names. Their size is limited, and uploads stop when the disk is nearly full.
+- ffmpeg may only read the formats AudioFP supports, which leaves out playlists that point to other files. It has no network access and a time limit.
+- Pages carry a content security policy that allows nothing from other servers.
+- Unexpected errors tell the caller nothing but a request id, which leads to the details in the log.
+- Links to recordings carry a token for one track that expires after an hour, not the key.
+
+## What it leaves to you
+
+- HTTPS. Put a reverse proxy in front, see [Deployment](docs/DEPLOYMENT.md#https-with-nginx).
+- User accounts, limits per user and a record of who did what.
+- Encryption of the database and the recordings on disk.
+- Updates of ffmpeg and libsndfile, which read whatever people upload. If those people are strangers, use the Docker image. It runs without privileges and with a read-only file system.

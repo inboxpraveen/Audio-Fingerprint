@@ -45,13 +45,17 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                                 "type": "object",
                                 "required": ["audio"],
                                 "properties": {
-                                    "audio": {"type": "string", "format": "binary"},
+                                    "audio": {"type": "string", "format": "binary", "description": "The clip"},
                                     "mode": {"type": "string", "enum": ["identify", "occurrences"], "default": "identify"},
                                     "top_k": {"type": "integer", "minimum": 1, "maximum": settings.max_top_k},
+                                    "min_score": {
+                                        "type": "number",
+                                        "minimum": 0,
+                                        "description": "How much evidence a match needs. Defaults to the server setting",
+                                    },
                                     "min_confidence": {"type": "number", "minimum": 0, "maximum": 1},
-                                    "min_aligned_hashes": {"type": "integer", "minimum": 1},
-                                    "min_peak_ratio": {"type": "number", "minimum": 0},
-                                    "max_occurrences": {"type": "integer", "minimum": 1, "maximum": 500},
+                                    "tag": {"type": "string", "description": "Only search tracks with this tag"},
+                                    "max_occurrences": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Per track, in occurrences mode"},
                                 },
                             }
                         }
@@ -62,6 +66,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                     "400": _err("Bad input"),
                     "415": _err("Unsupported format"),
                     "422": _err("Could not decode the audio"),
+                    "503": _err("Too many searches at once. Retry after the seconds in the Retry-After header"),
                 },
             }
         },
@@ -110,6 +115,8 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                     "400": _err("Bad input"),
                     "413": _err("Too large"),
                     "415": _err("Unsupported format"),
+                    "429": _err("The job queue is full. Retry after the seconds in the Retry-After header"),
+                    "507": _err("The disk is nearly full"),
                 },
             },
         },
@@ -223,7 +230,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
         "/tracks/{track_id}/stream-token": {
             "get": {
                 "tags": ["Tracks"],
-                "summary": "Mint a short-lived, track-scoped token for audio streaming",
+                "summary": "Get a short-lived link to one track's audio",
                 "description": "Only needed when the server requires an API key: <audio> elements cannot send headers. The token expires after an hour and grants access to this track's audio only.",
                 "parameters": [track_id_param],
                 "responses": {
@@ -247,7 +254,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                 },
             }
         },
-        "/tags": {"get": {"tags": ["Tracks"], "summary": "Distinct tags with counts", "responses": {"200": {"description": "OK"}}}},
+        "/tags": {"get": {"tags": ["Tracks"], "summary": "All tags, with the number of tracks that have them", "responses": {"200": {"description": "OK"}}}},
         "/jobs": {
             "get": {
                 "tags": ["Jobs"],
@@ -277,7 +284,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                 "tags": ["Jobs"],
                 "summary": "Remove a finished job from history",
                 "parameters": [job_id_param],
-                "responses": {"200": {"description": "Removed"}, "400": _err("Still running")},
+                "responses": {"200": {"description": "Removed"}, "409": _err("Still running")},
             },
         },
         "/jobs/{job_id}/cancel": {
@@ -285,24 +292,24 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                 "tags": ["Jobs"],
                 "summary": "Cancel a queued or running job",
                 "parameters": [job_id_param],
-                "responses": {"200": _json("Job"), "400": _err("Already finished")},
+                "responses": {"200": _json("Job"), "409": _err("Already finished")},
             }
         },
         "/health": {
             "get": {
                 "tags": ["System"],
-                "summary": "Liveness/readiness probe (no auth)",
+                "summary": "Is the server up? Needs no key",
                 "security": [],
                 "responses": {"200": {"description": "Healthy"}, "503": {"description": "Storage unavailable"}},
             }
         },
-        "/info": {"get": {"tags": ["System"], "summary": "Capabilities, formats, limits, defaults", "responses": {"200": {"description": "OK"}}}},
+        "/info": {"get": {"tags": ["System"], "summary": "Formats, limits, features and defaults of this server", "responses": {"200": {"description": "OK"}}}},
         "/stats": {"get": {"tags": ["System"], "summary": "Library statistics", "responses": {"200": {"description": "OK"}}}},
         "/settings": {
-            "get": {"tags": ["System"], "summary": "Runtime search defaults", "responses": {"200": {"description": "OK"}}},
+            "get": {"tags": ["System"], "summary": "Search defaults", "responses": {"200": {"description": "OK"}}},
             "put": {
                 "tags": ["System"],
-                "summary": "Update runtime search defaults (persisted)",
+                "summary": "Change the search defaults for everyone",
                 "requestBody": {
                     "required": True,
                     "content": {
@@ -311,9 +318,8 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                                 "type": "object",
                                 "properties": {
                                     "top_k": {"type": "integer"},
+                                    "min_score": {"type": "number"},
                                     "min_confidence": {"type": "number"},
-                                    "min_aligned_hashes": {"type": "integer"},
-                                    "min_peak_ratio": {"type": "number"},
                                     "mode": {"type": "string", "enum": ["identify", "occurrences"]},
                                 },
                             }
@@ -366,9 +372,9 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
             "query_end_sec": {"type": "number"},
             "track_start_sec": {"type": "number"},
             "track_end_sec": {"type": "number"},
-            "aligned_hashes": {"type": "integer"},
+            "score": {"type": "number"},
             "confidence": {"type": "number"},
-            "peak_ratio": {"type": "number"},
+            "aligned_hashes": {"type": "integer"},
             "quality": {"type": "string", "enum": ["strong", "likely", "weak"]},
         },
     }
@@ -411,9 +417,9 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                         "duration": {"type": "number"},
                         "source_type": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
-                        "confidence": {"type": "number", "description": "aligned hashes / query hashes inside the matched span (0 to 1)"},
+                        "score": {"type": "number", "description": "How much evidence there is, of the best occurrence. Grows with the length of the match"},
+                        "confidence": {"type": "number", "description": "The part of the matched stretch that agrees (0 to 1)"},
                         "aligned_hashes": {"type": "integer"},
-                        "peak_ratio": {"type": "number", "description": "spike height relative to the histogram background"},
                         "quality": {"type": "string", "enum": ["strong", "likely", "weak"]},
                         "offset_sec": {"type": "number"},
                         "track_offset_sec": {"type": "number"},
@@ -457,7 +463,7 @@ def build_openapi(settings: Settings) -> dict[str, Any]:
                         "title": {"type": "string"},
                         "artist": {"type": "string"},
                         "filename": {"type": "string"},
-                        "filepath": {"type": "string"},
+                        "filepath": {"type": "string", "description": "Only with the admin key"},
                         "content_hash": {"type": "string"},
                         "duration": {"type": "number"},
                         "num_peaks": {"type": "integer"},

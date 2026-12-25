@@ -10,6 +10,7 @@ because retrying wouldn't help there.
 from __future__ import annotations
 
 import collections
+import dataclasses
 import logging
 import os
 import threading
@@ -74,18 +75,22 @@ class IndexSummary:
     errors: list[dict[str, Any]] = field(default_factory=list)
     duplicates_of: list[dict[str, Any]] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, limit: int | None = None) -> dict[str, Any]:
+        """*limit* caps the lists. A job over 100 000 files would otherwise send megabytes to everyone who asks for its progress."""
+        data = {
             "total": self.total,
             "indexed": self.indexed,
             "duplicates": self.duplicates,
             "failed": self.failed,
             "cancelled": self.cancelled,
             "elapsed_sec": round(self.elapsed_sec, 2),
-            "track_ids": self.track_ids,
-            "errors": self.errors,
-            "duplicates_of": self.duplicates_of,
+            "track_ids": self.track_ids[:limit],
+            "errors": self.errors[:limit],
+            "duplicates_of": self.duplicates_of[:limit],
         }
+        if limit is not None and max(len(self.track_ids), len(self.errors), len(self.duplicates_of)) > limit:
+            data["lists_truncated_at"] = limit
+        return data
 
 
 ProgressCallback = Callable[[str, IndexOutcome | None, ProgressTracker], None]
@@ -133,7 +138,6 @@ class Indexer:
         metadata: dict[str, Any] | None = None,
         source: str = "file",
         original_filename: str | None = None,
-        track_id: str | None = None,
     ) -> IndexOutcome:
         """Index a single file. Never raises for problems with the file itself."""
         started = time.time()
@@ -157,11 +161,11 @@ class Indexer:
                 existing = self.storage.find_by_content_hash(content_hash)
                 if existing is not None:
                     logger.info("Skipping %s: identical content already indexed as %s", display_name, existing.track_id)
-                    return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                    return self._already_there(path, existing, tags, started)
             elif self.settings.dedupe == "path":
                 existing = self.storage.find_by_filepath(path)
                 if existing is not None:
-                    return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                    return self._already_there(path, existing, tags, started)
 
             fp = self.fingerprinter.fingerprint_file(path, display_name=display_name)
 
@@ -179,27 +183,20 @@ class Indexer:
                 file_size=file_size,
                 tags=normalize_tags(tags),
                 metadata={"source": source, **(metadata or {})},
+                signature=self.settings.fingerprint_signature(),
             )
-            if track_id:
-                record.track_id = track_id
             if fp.num_hashes == 0:
-                return IndexOutcome(
-                    path,
-                    OUTCOME_FAILED,
-                    error="No fingerprint could be extracted (silent, extremely short or noise-only audio)",
-                    error_code="empty_fingerprint",
-                    elapsed_sec=time.time() - started,
-                )
+                return self._nothing_to_index(path, started)
 
             with self._store_lock:
                 if self.settings.dedupe == "content":
                     existing = self.storage.find_by_content_hash(content_hash)
                     if existing is not None:
-                        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                        return self._already_there(path, existing, tags, started)
                 elif self.settings.dedupe == "path":
                     existing = self.storage.find_by_filepath(path)
                     if existing is not None:
-                        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+                        return self._already_there(path, existing, tags, started)
                 stored = self.storage.add_track(record, fp.hashes, fp.hash_times)
             elapsed = time.time() - started
             logger.info(
@@ -215,17 +212,69 @@ class Indexer:
 
         except StorageError:
             raise
-        except AudioFPError as exc:
-            logger.warning("Failed to index %s: %s", display_name, exc.message)
-            return IndexOutcome(path, OUTCOME_FAILED, error=exc.message, error_code=exc.code, elapsed_sec=time.time() - started)
-        except MemoryError:
-            logger.error("Out of memory while indexing %s", display_name)
-            return IndexOutcome(
-                path, OUTCOME_FAILED, error="Out of memory while processing this file", error_code="out_of_memory", elapsed_sec=time.time() - started
-            )
         except Exception as exc:
-            logger.exception("Unexpected error while indexing %s", display_name)
-            return IndexOutcome(path, OUTCOME_FAILED, error=f"{type(exc).__name__}: {exc}", error_code="internal_error", elapsed_sec=time.time() - started)
+            return self._failure(path, display_name, exc, started)
+
+    def _already_there(self, path: str, existing: TrackRecord, tags: Iterable[str] | str | None, started: float) -> IndexOutcome:
+        """The file is skipped, but its new tags are not. Otherwise a search for that tag would never find it."""
+        new = [tag for tag in normalize_tags(tags) if tag not in existing.tags]
+        if new:
+            existing = self.storage.update_track(existing.track_id, {"tags": [*existing.tags, *new]})
+        return IndexOutcome(path, OUTCOME_DUPLICATE, track=existing, duplicate_of=existing.track_id, elapsed_sec=time.time() - started)
+
+    @staticmethod
+    def _nothing_to_index(path: str, started: float) -> IndexOutcome:
+        return IndexOutcome(
+            path,
+            OUTCOME_FAILED,
+            error="No fingerprint could be extracted. The audio is silent or far too short.",
+            error_code="empty_fingerprint",
+            elapsed_sec=time.time() - started,
+        )
+
+    @staticmethod
+    def _failure(path: str, display_name: str, exc: Exception, started: float) -> IndexOutcome:
+        elapsed = time.time() - started
+        if isinstance(exc, AudioFPError):
+            logger.warning("Failed to index %s: %s", display_name, exc.message)
+            return IndexOutcome(path, OUTCOME_FAILED, error=exc.message, error_code=exc.code, elapsed_sec=elapsed)
+        if isinstance(exc, MemoryError):
+            logger.error("Out of memory while indexing %s", display_name)
+            return IndexOutcome(path, OUTCOME_FAILED, error="Out of memory while processing this file", error_code="out_of_memory", elapsed_sec=elapsed)
+        logger.error("Unexpected error while indexing %s", display_name, exc_info=exc)
+        return IndexOutcome(path, OUTCOME_FAILED, error=f"{type(exc).__name__}: {exc}", error_code="internal_error", elapsed_sec=elapsed)
+
+    # ------------------------------------------------------------------ existing tracks
+    def reindex_track(self, record: TrackRecord) -> IndexOutcome:
+        """Fingerprint the file of a known track again. Id, title, tags, metadata and date stay as they are."""
+        started = time.time()
+        name = record.filename or os.path.basename(record.filepath)
+        try:
+            if not record.filepath or not os.path.isfile(record.filepath):
+                return IndexOutcome(record.filepath or name, OUTCOME_FAILED, track=record, error="The original file is gone", error_code="file_missing")
+            fp = self.fingerprinter.fingerprint_file(record.filepath, display_name=name)
+            if fp.num_hashes == 0:
+                return self._nothing_to_index(record.filepath, started)
+            fresh = dataclasses.replace(
+                record,
+                ref=None,
+                content_hash=sha256_file(record.filepath) if self.settings.dedupe == "content" else record.content_hash,
+                duration=round(fp.duration_sec, 3),
+                num_peaks=fp.num_peaks,
+                num_hashes=fp.num_hashes,
+                file_size=os.path.getsize(record.filepath),
+                signature=self.settings.fingerprint_signature(),
+            )
+            stored = self.storage.add_track(fresh, fp.hashes, fp.hash_times)
+            return IndexOutcome(record.filepath, OUTCOME_INDEXED, track=stored, elapsed_sec=time.time() - started)
+        except StorageError:
+            raise
+        except Exception as exc:
+            return self._failure(record.filepath, name, exc, started)
+
+    def reindex_tracks(self, records: list[TrackRecord], **kwargs: Any) -> IndexSummary:
+        """:meth:`reindex_track` for many tracks, with the same options as :meth:`index_paths`."""
+        return self._run_all(records, lambda r: r.filepath or r.filename, self.reindex_track, **kwargs)
 
     # ------------------------------------------------------------------ many files
     def index_paths(
@@ -234,28 +283,37 @@ class Indexer:
         *,
         tags: Iterable[str] | str | None = None,
         source: str = "directory",
+        **kwargs: Any,
+    ) -> IndexSummary:
+        """Index many files concurrently on the shared executor. Takes the options of :meth:`_run_all`."""
+        return self._run_all(paths, str, lambda path: self.index_file(path, tags=tags, source=source), **kwargs)
+
+    def _run_all(
+        self,
+        items: list[Any],
+        path_of: Callable[[Any], str],
+        work: Callable[[Any], IndexOutcome],
+        *,
         progress: ProgressCallback | None = None,
         should_cancel: Callable[[], bool] | None = None,
         max_errors: int | None = None,
         tracker: ProgressTracker | None = None,
     ) -> IndexSummary:
-        """Index many files concurrently on the shared executor.
-
-        Files go in through a sliding window of 2 x workers, so a cancel takes
+        """Run *work* on every item. Items go in through a sliding window of 2 x workers, so a cancel takes
         effect quickly and memory stays bounded even on a 100 000-file run.
         """
         started = time.time()
-        summary = IndexSummary(total=len(paths))
-        tracker = tracker or ProgressTracker(total=len(paths))
-        tracker.total = len(paths)
+        summary = IndexSummary(total=len(items))
+        tracker = tracker or ProgressTracker(total=len(items))
+        tracker.total = len(items)
         max_errors = self.settings.job_max_errors if max_errors is None else max_errors
-        if not paths:
+        if not items:
             summary.elapsed_sec = time.time() - started
             return summary
 
         window = max(2, self.settings.effective_index_workers * 2)
         pending: dict[Future, str] = {}
-        queue = collections.deque(paths)
+        queue = collections.deque(items)
         storage_failure: StorageError | None = None
 
         def _submit_next() -> None:
@@ -263,10 +321,10 @@ class Indexer:
                 if should_cancel and should_cancel():
                     queue.clear()
                     return
-                path = queue.popleft()
+                item = queue.popleft()
+                path = path_of(item)
                 tracker.start_item(os.path.basename(path))
-                fut = self.executor.submit(self.index_file, path, tags=tags, source=source)
-                pending[fut] = path
+                pending[self.executor.submit(work, item)] = path
 
         _submit_next()
         while pending:

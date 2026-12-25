@@ -13,8 +13,8 @@ anchor's absolute frame index is stored next to the hash for offset voting.
 
 Pairs of simultaneous peaks (``delta_t == 0``, the harmonics of one chord)
 describe timbre rather than sequence. We keep them by default because strong
-harmonics survive noise well. The matcher separately requires an alignment to
-span several distinct frames, so one shared chord can never pass as a match.
+harmonics survive noise well. The matcher limits how much any half second can
+contribute, so one shared chord can never pass as a match.
 Set ``min_time_delta=1`` to drop them for very repetitive material.
 
 A hash value is a deterministic function of the audio content alone and

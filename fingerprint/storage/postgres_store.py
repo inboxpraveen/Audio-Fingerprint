@@ -42,6 +42,7 @@ _TRACK_COLUMNS = (
     "indexed_at",
     "tags",
     "metadata",
+    "signature",
 )
 
 _SCHEMA = """
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     tags         JSONB NOT NULL DEFAULT '[]'::jsonb,
     metadata     JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+ALTER TABLE tracks ADD COLUMN IF NOT EXISTS signature TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tracks_content_hash ON tracks (content_hash);
 CREATE INDEX IF NOT EXISTS idx_tracks_filepath ON tracks (filepath);
 CREATE INDEX IF NOT EXISTS idx_tracks_indexed_at ON tracks (indexed_at);
@@ -174,8 +176,8 @@ class PostgresStore(StorageBackend):
                 cur.execute(
                     """
                     INSERT INTO tracks (track_id, title, artist, filename, filepath, content_hash, duration,
-                                        num_peaks, num_hashes, source_type, file_size, indexed_at, tags, metadata)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING ref
+                                        num_peaks, num_hashes, source_type, file_size, indexed_at, tags, metadata, signature)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING ref
                     """,
                     (
                         record.track_id,
@@ -192,6 +194,7 @@ class PostgresStore(StorageBackend):
                         float(record.indexed_at),
                         Jsonb(record.tags),
                         Jsonb(record.metadata),
+                        record.signature,
                     ),
                 )
                 ref = int(cur.fetchone()[0])

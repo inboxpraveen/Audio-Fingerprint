@@ -1,5 +1,5 @@
 # Convenience targets (Linux/macOS; on Windows run the commands directly).
-.PHONY: install dev test test-all lint format serve doctor docker clean
+.PHONY: install dev test test-all lint format benchmark serve doctor docker clean
 
 install:
 	pip install -e .
@@ -15,12 +15,15 @@ test-all:
 	pytest -q -m "slow or not slow"
 
 lint:
-	ruff check fingerprint tests run.py
-	ruff format --check fingerprint tests run.py
+	ruff check .
+	ruff format --check .
 
 format:
-	ruff format fingerprint tests run.py
-	ruff check --fix fingerprint tests run.py
+	ruff format .
+	ruff check --fix .
+
+benchmark:
+	python benchmarks/accuracy.py
 
 serve:
 	audiofp serve

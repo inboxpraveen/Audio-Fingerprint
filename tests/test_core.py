@@ -25,8 +25,8 @@ from .conftest import SRC_SR, synth_signal, write_wav
 SR = 11025
 
 
-def reference_peaks(y: np.ndarray, n_fft=2048, hop=512, size=20, min_amp=10.0):
-    """Independent whole-signal implementation (explicit frame loop) of the constellation map."""
+def reference_peaks(y: np.ndarray, n_fft=2048, hop=512, size=(40, 10), threshold=0.05):
+    """An independent, slow implementation of the peak picking, working on the whole signal at once."""
     win = get_window("hann", n_fft, fftbins=True)
     pad = n_fft // 2
     yp = np.concatenate([np.zeros(pad), y.astype(np.float64), np.zeros(pad)])
@@ -34,8 +34,13 @@ def reference_peaks(y: np.ndarray, n_fft=2048, hop=512, size=20, min_amp=10.0):
     spec = np.empty((n_fft // 2 + 1, n_frames), dtype=np.float32)
     for i in range(n_frames):
         spec[:, i] = np.abs(np.fft.rfft(yp[i * hop : i * hop + n_fft] * win))
-    mask = (maximum_filter(spec, size=size) == spec) & (spec > min_amp)
-    f, t = np.nonzero(mask)
+    loudest = spec.max(axis=0)
+    width = min(43, n_frames)  # two seconds of frames
+    limits = np.empty(n_frames)
+    for i in range(n_frames):
+        around = np.sort([loudest[min(max(i - width // 2 + k, 0), n_frames - 1)] for k in range(width)])
+        limits[i] = max(around[int(width * 0.8)] * threshold, np.percentile(loudest, 90) * 0.005, 10 ** (-75 / 20) / 4 * n_fft)
+    f, t = np.nonzero((maximum_filter(spec, size=size) == spec) & (spec > limits))
     order = np.lexsort((f, t))
     return t[order], f[order]
 
@@ -45,11 +50,15 @@ def reference_peaks(y: np.ndarray, n_fft=2048, hop=512, size=20, min_amp=10.0):
 # ---------------------------------------------------------------------------
 
 
+def extractor(**kw) -> PeakExtractor:
+    return PeakExtractor(2048, 512, 40, 10, 0.05, **kw)
+
+
 @pytest.mark.parametrize("chunk", [10**9, 50_000, 4096, 2048, 777])
 def test_chunked_peaks_identical_to_whole_signal(chunk):
     y = synth_signal(seed=5, seconds=12.3, sr=SR)
     rt, rf = reference_peaks(y)
-    ex = PeakExtractor(2048, 512, 20, 10.0)
+    ex = extractor()
     for start in range(0, y.size, chunk):
         ex.push(y[start : start + chunk])
     t, f, n = ex.finish()
@@ -59,34 +68,51 @@ def test_chunked_peaks_identical_to_whole_signal(chunk):
 
 
 def test_extractor_edge_cases():
-    ex = PeakExtractor(2048, 512, 20, 10.0)
+    ex = extractor()
     t, _f, n = ex.finish()  # nothing pushed
     assert t.size == 0 and n == 0
-    ex = PeakExtractor(2048, 512, 20, 10.0)
+    ex = extractor()
     ex.push(np.zeros(100, dtype=np.float32))  # shorter than one frame
     t, _f, n = ex.finish()
     assert n == 100 and t.size == 0
     with pytest.raises(RuntimeError):
         ex.push(np.zeros(10, dtype=np.float32))
     with pytest.raises(ValueError):
-        PeakExtractor(2047, 512, 20, 10)
+        PeakExtractor(2047, 512, 40, 10, 0.05)
 
 
-def test_gain_changes_threshold_not_positions():
-    y = synth_signal(seed=6, seconds=6, sr=SR) * 0.05  # quiet
-    s = Settings.load(dotenv=False, env={})
-    fp = Fingerprinter(s)
-    quiet = fp.fingerprint_array(y, normalize=False)
-    normalised = fp.fingerprint_array(y, normalize=True)
-    assert normalised.num_peaks > quiet.num_peaks
-    assert normalised.gain == pytest.approx(1 / np.abs(y).max())
-    # single-pass normalisation must equal fingerprinting the explicitly scaled signal
-    scaled = fp.fingerprint_array(y / np.abs(y).max(), normalize=False)
-    assert np.array_equal(normalised.peak_times, scaled.peak_times) and np.array_equal(normalised.peak_freqs, scaled.peak_freqs)
-    # every quiet peak is also a normalised peak (thresholding only removes peaks)
-    quiet_set = set(zip(quiet.peak_times.tolist(), quiet.peak_freqs.tolist()))
-    norm_set = set(zip(normalised.peak_times.tolist(), normalised.peak_freqs.tolist()))
-    assert quiet_set <= norm_set
+def test_volume_does_not_change_the_peaks():
+    y = synth_signal(seed=6, seconds=6, sr=SR)
+    fp = Fingerprinter(Settings.load(dotenv=False, env={}))
+    loud, quiet = fp.fingerprint_array(y), fp.fingerprint_array(y * 0.03)
+    assert loud.num_peaks > 50
+    assert np.array_equal(loud.peak_times, quiet.peak_times) and np.array_equal(loud.peak_freqs, quiet.peak_freqs)
+
+
+def test_a_click_does_not_silence_the_rest_of_the_recording():
+    y = synth_signal(seed=6, seconds=12, sr=SR) * 0.05
+    fp = Fingerprinter(Settings.load(dotenv=False, env={}))
+    clean = fp.fingerprint_array(y)
+    y[5 * SR : 5 * SR + 60] = 1.0
+    clicked = fp.fingerprint_array(y)
+    before, after = set(clean.hashes.tolist()), set(clicked.hashes.tolist())
+    assert len(before & after) > 0.8 * len(before)
+
+
+def test_silence_has_no_peaks():
+    fp = Fingerprinter(Settings.load(dotenv=False, env={}))
+    hiss = np.random.default_rng(0).normal(0, 1e-5, 5 * SR).astype(np.float32)
+    assert fp.fingerprint_array(np.zeros(5 * SR, dtype=np.float32)).num_hashes == 0
+    assert fp.fingerprint_array(hiss).num_hashes == 0
+
+
+def test_queries_carry_extra_probes():
+    y = synth_signal(seed=9, seconds=5, sr=SR)
+    fp = Fingerprinter(Settings.load(dotenv=False, env={}))
+    stored, query = fp.fingerprint_array(y), fp.fingerprint_array(y, query=True)
+    assert np.array_equal(stored.hashes, query.hashes)  # what gets stored doesn't depend on it
+    assert stored.lookup[0].size == stored.num_hashes and query.lookup[0].size > 2 * stored.num_hashes
+    assert set(stored.hashes.tolist()) <= set(query.lookup[0].tolist())
 
 
 def test_fingerprint_file_matches_array_and_is_deterministic(tmp_path):
@@ -312,20 +338,58 @@ def test_identify_clip_offset_and_rejection(library):
     s, fp, store, signals = library
     matcher = Matcher(s)
     clip = signals["two"][int(7.0 * SR) : int(11.0 * SR)]
-    matches = matcher.match(fp.fingerprint_array(clip), store)
+    matches = matcher.match(fp.fingerprint_array(clip, query=True), store)
     assert len(matches) == 1 and matches[0].track.title == "two"
     best = matches[0].best
     assert fp.frames_to_seconds(best.offset_frames) == pytest.approx(7.0, abs=0.1)
-    assert matches[0].confidence > 0.2 and matches[0].peak_ratio > 15
-    assert quality_label(matches[0].confidence, matches[0].peak_ratio) in ("strong", "likely")
+    assert fp.frames_to_seconds(best.query_end_frames - best.query_start_frames) > 2.5  # nearly all of the clip
+    assert matches[0].confidence > 0.8 and matches[0].score > 25 and quality_label(matches[0].score) == "strong"
 
     unrelated = soxr.resample(synth_signal(seed=4242, seconds=4), SRC_SR, SR)
-    assert matcher.match(fp.fingerprint_array(unrelated), store) == []
+    assert matcher.match(fp.fingerprint_array(unrelated, query=True), store) == []
 
     rng = np.random.default_rng(3)
     noisy = clip + rng.normal(0, clip.std(), clip.size).astype(np.float32)
-    matches = matcher.match(fp.fingerprint_array(noisy), store)
+    matches = matcher.match(fp.fingerprint_array(noisy, query=True), store)
     assert matches and matches[0].track.title == "two"
+
+
+def test_one_shared_moment_is_not_a_match(library):
+    """Two recordings can have one word or one chord in common. That gives dozens of hashes at a single offset."""
+    s, fp, store, signals = library
+    query = soxr.resample(synth_signal(seed=4243, seconds=8), SRC_SR, SR)
+    query[3 * SR : 3 * SR + int(0.7 * SR)] = signals["one"][5 * SR : 5 * SR + int(0.7 * SR)]
+    probe = fp.fingerprint_array(query, query=True)
+    assert Matcher(s).match(probe, store) == []
+    found = {m.track.title: m for m in Matcher(s).match(probe, store, MatchOptions.from_settings(s, min_score=2))}
+    assert fp.frames_to_seconds(found["one"].offset_frames) == pytest.approx(2.0, abs=0.1)  # it is seen, it just isn't enough
+
+
+def test_prompt_repeated_many_times_is_found_every_time():
+    s = Settings.load(dotenv=False, env={})
+    fp, store = Fingerprinter(s), MemoryStore()
+    prompt = soxr.resample(synth_signal(seed=300, seconds=4), SRC_SR, SR)
+    f = fp.fingerprint_array(prompt)
+    store.add_track(TrackRecord(title="prompt", duration=4, num_hashes=f.num_hashes), f.hashes, f.hash_times)
+    parts, starts, at = [], [], 0
+    for i in range(20):
+        gap = soxr.resample(synth_signal(seed=400 + i, seconds=5 + i % 4), SRC_SR, SR)
+        parts += [gap, prompt]
+        starts.append((at + gap.size) / SR)
+        at += gap.size + prompt.size
+    query = fp.fingerprint_array(np.concatenate(parts), query=True)
+    (match,) = Matcher(s).match(query, store, MatchOptions.from_settings(s, mode="occurrences"))
+    assert sorted(-fp.frames_to_seconds(o.offset_frames) for o in match.occurrences) == pytest.approx(starts, abs=0.1)
+
+
+def test_tag_filter(library):
+    s, fp, store, signals = library
+    tracks = {t.title: t for t in store.list_tracks()[0]}
+    store.update_track(tracks["two"].track_id, {"tags": ["music"]})
+    query = fp.fingerprint_array(signals["two"][: 5 * SR], query=True)
+    matcher = Matcher(s)
+    assert [m.track.title for m in matcher.match(query, store, MatchOptions.from_settings(s, tag="music"))] == ["two"]
+    assert matcher.match(query, store, MatchOptions.from_settings(s, tag="prompts")) == []
 
 
 def test_occurrences_mode_finds_pattern_twice_and_negative_offsets(library):
@@ -337,7 +401,7 @@ def test_occurrences_mode_finds_pattern_twice_and_negative_offsets(library):
     filler = soxr.resample(synth_signal(seed=77, seconds=40), SRC_SR, SR)
     recording = np.concatenate([filler[: 10 * SR], pattern, filler[10 * SR : 25 * SR], pattern, filler[25 * SR :]])
     opts = MatchOptions.from_settings(s, mode="occurrences", top_k=5)
-    matches = matcher.match(fp.fingerprint_array(recording), store, opts)
+    matches = matcher.match(fp.fingerprint_array(recording, query=True), store, opts)
     by_title = {m.track.title: m for m in matches}
     assert "jingle" in by_title
     occ = sorted(by_title["jingle"].occurrences, key=lambda o: o.offset_frames)
@@ -350,7 +414,7 @@ def test_occurrences_mode_finds_pattern_twice_and_negative_offsets(library):
     # the span end is anchor-based, so it runs a little short of the true end (anchors near the end pair with peaks outside the pattern)
     assert 11.5 <= fp.frames_to_seconds(occ[1].query_end_frames) <= 13.2
     # identify mode reports a single occurrence
-    ident = matcher.match(fp.fingerprint_array(recording), store, MatchOptions.from_settings(s, top_k=5))
+    ident = matcher.match(fp.fingerprint_array(recording, query=True), store, MatchOptions.from_settings(s, top_k=5))
     assert len({m.track.title: m for m in ident}["jingle"].occurrences) == 1
 
 
@@ -358,12 +422,15 @@ def test_match_options_validation_and_thresholds(library):
     s, fp, store, signals = library
     with pytest.raises(MatchingError):
         MatchOptions.from_settings(s, mode="fuzzy")
-    opts = MatchOptions.from_settings(s, top_k=10_000, min_confidence=5, min_peak_ratio=-1)
-    assert opts.top_k == s.max_top_k and opts.min_confidence == 1.0 and opts.min_peak_ratio == 0.0
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(MatchingError):
+            MatchOptions.from_settings(s, min_score=bad)
+    opts = MatchOptions.from_settings(s, top_k=10_000, min_confidence=5, min_score=-1)
+    assert opts.top_k == s.max_top_k and opts.min_confidence == 1.0 and opts.min_score == 1.0
+    assert MatchOptions.from_settings(s).min_score == MatchOptions().min_score == s.min_score
     clip = signals["one"][int(2 * SR) : int(6 * SR)]
-    query = fp.fingerprint_array(clip)
-    assert Matcher(s).match(query, store, MatchOptions.from_settings(s, min_confidence=0.999)) == []
-    assert Matcher(s).match(query, store, MatchOptions.from_settings(s, min_aligned_hashes=10**6)) == []
+    query = fp.fingerprint_array(clip, query=True)
+    assert Matcher(s).match(query, store, MatchOptions.from_settings(s, min_score=1000)) == []
     assert Matcher(s).match(query, store, MatchOptions.from_settings(s, top_k=1))[0].track.title == "one"
     empty = fp.fingerprint_array(np.zeros(SR, dtype=np.float32))
     assert Matcher(s).match(empty, store) == []
@@ -373,7 +440,7 @@ def test_common_hash_cap_and_vote_budget(library):
     """Stop-word hashes are skipped and the vote budget bounds the join, without losing a clear match."""
     s, fp, store, signals = library
     clip = signals["one"][int(3 * SR) : int(7 * SR)]
-    query = fp.fingerprint_array(clip)
+    query = fp.fingerprint_array(clip, query=True)
     strict = MatchOptions.from_settings(s, max_rows_per_hash=1)  # every hash shared by >1 rows is a "stop word"
     stats: dict = {}
     h, _r, _t = store.query_hashes(np.unique(query.hashes), max_rows_per_hash=1, stats=stats)
@@ -381,8 +448,7 @@ def test_common_hash_cap_and_vote_budget(library):
     matcher = Matcher(s)
     assert matcher.match(query, store, strict)  # still identifies with only unique hashes
     tiny_budget = MatchOptions.from_settings(s, max_search_votes=10_000)
-    matches = matcher.match(query, store, tiny_budget)
-    diag = matcher.last_diagnostics
+    matches, diag = matcher.search(query, store, tiny_budget)
     assert diag.votes <= 10_000 and matches and matches[0].track.title == "one"
     assert diag.candidate_tracks >= diag.scored_tracks >= 1
 
@@ -390,9 +456,7 @@ def test_common_hash_cap_and_vote_budget(library):
 def test_prefilter_skips_hopeless_tracks(library):
     s, fp, store, signals = library
     clip = signals["two"][int(2 * SR) : int(6 * SR)]
-    matcher = Matcher(s)
-    matcher.match(fp.fingerprint_array(clip), store)
-    diag = matcher.last_diagnostics
+    _matches, diag = Matcher(s).search(fp.fingerprint_array(clip, query=True), store)
     assert diag.scored_tracks < diag.candidate_tracks or diag.candidate_tracks == 1
 
 
@@ -407,7 +471,7 @@ def test_occurrences_on_highly_repetitive_audio_is_bounded():
     track = np.tile(loop, 150)  # 5 minutes of the same 2-second loop
     f = fp.fingerprint_array(track)
     store.add_track(TrackRecord(title="loop", duration=track.size / SR, num_hashes=f.num_hashes), f.hashes, f.hash_times)
-    query = fp.fingerprint_array(np.tile(loop, 15))  # 30 s of the loop
+    query = fp.fingerprint_array(np.tile(loop, 15), query=True)  # 30 s of the loop
     started = time.time()
     matches = Matcher(s).match(query, store, MatchOptions.from_settings(s, mode="occurrences", top_k=3))
     elapsed = time.time() - started

@@ -47,10 +47,12 @@ class TrackRecord:
     indexed_at: float = field(default_factory=time.time)
     tags: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    signature: str = ""  # Settings.fingerprint_signature() at the time of indexing
 
     def to_dict(self, include_path: bool = True) -> dict[str, Any]:
         data = asdict(self)
         data.pop("ref", None)
+        data.pop("signature", None)
         if not include_path:
             data.pop("filepath", None)
         return data
@@ -69,9 +71,13 @@ def normalize_tags(tags: Iterable[str] | str | None) -> list[str]:
         return []
     if isinstance(tags, str):
         tags = tags.split(",")
+    elif not isinstance(tags, (list, tuple, set, frozenset)):
+        raise ValidationError("tags must be a list of strings or a comma-separated string")
     seen: list[str] = []
     for tag in tags:
-        tag = str(tag).strip().lower()
+        if not isinstance(tag, (str, int, float)):
+            raise ValidationError("tags must be a list of strings or a comma-separated string")
+        tag = str(tag).strip().lower()[:100]
         if tag and tag not in seen:
             seen.append(tag)
     return seen[:50]
@@ -123,17 +129,16 @@ class StorageBackend(ABC):
         stored = self.get_meta(META_SIGNATURE)
         if stored is None:
             if self.count_tracks() == 0:
-                self.set_meta(META_SIGNATURE, signature)
-                self.set_meta(META_PARAMS, json.dumps(params, sort_keys=True))
+                self.stamp(signature, params)
                 self.set_meta("created_at", str(time.time()))
             return
         if stored == signature or compat == "ignore":
             return
         message = (
-            "The fingerprint database was built with different fingerprint parameters "
-            f"(stored signature {stored}, current {signature}). Matching would silently degrade. "
-            "Either restore the original AUDIOFP_* fingerprint settings, point AUDIOFP_SQLITE_PATH / "
-            "AUDIOFP_POSTGRES_DSN at a new database, or re-index everything with `audiofp db reset`."
+            "The library was indexed by a different version of AudioFP or with different fingerprint settings "
+            f"(stored signature {stored}, current {signature}), so searches would find little or nothing. "
+            "Run `audiofp reindex` to update it from the original files. Ids, titles, tags and metadata are kept. "
+            "If you changed a fingerprint setting by accident, put it back instead."
         )
         if compat == "warn":
             import logging
@@ -145,8 +150,17 @@ class StorageBackend(ABC):
             details={"stored_signature": stored, "current_signature": signature, "stored_params": self.get_meta(META_PARAMS)},
         )
 
+    def stamp(self, signature: str, params: dict[str, Any]) -> None:
+        """Record that every fingerprint in this store was made with these parameters."""
+        self.set_meta(META_SIGNATURE, signature)
+        self.set_meta(META_PARAMS, json.dumps(params, sort_keys=True))
+
     def close(self) -> None:  # noqa: B027 (optional hook, backends without connections need not override)
         """Release connections. Safe to call more than once."""
+
+    def recover(self) -> list[TrackRecord]:
+        """Tracks whose fingerprints were lost when a previous process was killed. They have been removed; index them again."""
+        return []
 
     def flush(self) -> int:
         """Write any buffered fingerprints; returns the number of rows written."""
@@ -211,6 +225,14 @@ class StorageBackend(ABC):
 
     @abstractmethod
     def count_tracks(self) -> int: ...
+
+    def tag_counts(self) -> dict[str, int]:
+        """How many tracks have each tag."""
+        counts: dict[str, int] = {}
+        for record in self.list_tracks(limit=0)[0]:
+            for tag in record.tags:
+                counts[tag] = counts.get(tag, 0) + 1
+        return counts
 
     # ------------------------------------------------------------------ hashes
     @abstractmethod

@@ -60,6 +60,11 @@ class TextFormatter(logging.Formatter):
     def __init__(self) -> None:
         super().__init__(self.default_fmt, datefmt="%Y-%m-%d %H:%M:%S")
 
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        # File names and URLs end up in messages. A line break in one of them must not look like a new log line.
+        record.message = "".join(c if c.isprintable() else repr(c)[1:-1] for c in record.message)
+        return super().formatMessage(record)
+
     def format(self, record: logging.LogRecord) -> str:
         if not hasattr(record, "request_id"):
             record.request_id = "-"

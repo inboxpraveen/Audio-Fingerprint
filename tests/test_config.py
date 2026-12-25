@@ -1,14 +1,17 @@
+from pathlib import Path
+
 import pytest
 
+from fingerprint.cli import main
 from fingerprint.config import ENV_PREFIX, Settings, describe_settings
 from fingerprint.utils.exceptions import ConfigurationError
 
 
 def test_defaults_and_profiles():
     dev = Settings.load(dotenv=False, env={})
-    assert dev.profile == "development" and dev.debug is True and dev.cors_origins == []  # same-origin only, even in dev
+    assert dev.profile == "development" and dev.host == "127.0.0.1" and dev.cors_origins == []  # same-origin only, even in dev
     prod = Settings.load(dotenv=False, env={}, profile="production")
-    assert prod.debug is False and prod.host == "0.0.0.0" and prod.is_production
+    assert prod.host == "0.0.0.0" and prod.is_production
     test = Settings.load(dotenv=False, env={}, profile="testing")
     assert test.storage_type == "memory" and test.persist_jobs is False
 
@@ -17,13 +20,13 @@ def test_env_overrides_and_coercion():
     env = {
         f"{ENV_PREFIX}PROFILE": "production",
         f"{ENV_PREFIX}PORT": "8080",
-        f"{ENV_PREFIX}DEBUG": "true",
+        f"{ENV_PREFIX}TRUST_PROXY": "true",
         f"{ENV_PREFIX}MIN_CONFIDENCE": "0.25",
         f"{ENV_PREFIX}INDEX_ROOTS": "/srv/a, /srv/b",
         f"{ENV_PREFIX}CORS_ORIGINS": "",
     }
     s = Settings.load(dotenv=False, env=env)
-    assert s.profile == "production" and s.port == 8080 and s.debug is True
+    assert s.profile == "production" and s.port == 8080 and s.trust_proxy is True
     assert s.min_confidence == 0.25 and s.index_roots == ["/srv/a", "/srv/b"]
     assert s.cors_origins == []  # empty env value keeps the default (none)
 
@@ -39,7 +42,11 @@ def test_explicit_overrides_win():
     "env,fragment",
     [
         ({f"{ENV_PREFIX}PORT": "abc"}, "PORT"),
-        ({f"{ENV_PREFIX}DEBUG": "maybe"}, "DEBUG"),
+        ({f"{ENV_PREFIX}TRUST_PROXY": "maybe"}, "TRUST_PROXY"),
+        ({f"{ENV_PREFIX}MIN_SCORE": "nan"}, "min_score"),
+        ({f"{ENV_PREFIX}SERVER_THREADS": "0"}, "server_threads"),
+        ({f"{ENV_PREFIX}SEARCH_KEY": "only-this-one"}, "search_key"),
+        ({f"{ENV_PREFIX}SEARCH_KEY": "same", f"{ENV_PREFIX}API_KEY": "same"}, "different"),
         ({f"{ENV_PREFIX}STORAGE_TYPE": "redis"}, "storage_type"),
         ({f"{ENV_PREFIX}STORAGE_TYPE": "postgres"}, "postgres_dsn"),
         ({f"{ENV_PREFIX}N_FFT": "2047"}, "n_fft"),
@@ -88,11 +95,19 @@ def test_public_dict_redacts_secrets():
     assert public["api_key"] == "***" and public["postgres_dsn"] == ""
 
 
+def test_the_reference_in_the_docs_is_up_to_date(capsys):
+    """If this fails, paste the output of `audiofp config --describe` into docs/CONFIGURATION.md."""
+    main(["config", "--describe"])
+    reference = capsys.readouterr().out.strip()
+    docs = Path(__file__).parents[1] / "docs" / "CONFIGURATION.md"
+    assert reference in docs.read_text(encoding="utf-8")
+
+
 def test_describe_settings_has_docs_for_every_field():
     rows = describe_settings()
     assert rows and all(r["help"] for r in rows)
     names = {r["name"] for r in rows}
-    assert {"sample_rate", "api_key", "index_roots", "min_peak_ratio"} <= names
+    assert {"sample_rate", "api_key", "index_roots", "min_score"} <= names
 
 
 def test_log_file_resolution(tmp_path):
@@ -116,3 +131,34 @@ def test_derived_paths(tmp_path):
     assert s.upload_dir_resolved.endswith("uploads")
     assert s.max_content_length == s.max_upload_mb * 1024 * 1024
     assert s.effective_index_workers >= 1
+
+
+def test_secrets_from_files(tmp_path):
+    (tmp_path / "key").write_text("from-a-file\n")
+    s = Settings.load(dotenv=False, env={f"{ENV_PREFIX}API_KEY_FILE": str(tmp_path / "key")})
+    assert s.api_key == "from-a-file" and s.notes and "shorter than 16" in s.notes[0]
+    both = Settings.load(dotenv=False, env={f"{ENV_PREFIX}API_KEY_FILE": str(tmp_path / "key"), f"{ENV_PREFIX}API_KEY": "from-the-environment"})
+    assert both.api_key == "from-the-environment" and both.notes == []
+    with pytest.raises(ConfigurationError, match="API_KEY_FILE"):
+        Settings.load(dotenv=False, env={f"{ENV_PREFIX}API_KEY_FILE": str(tmp_path / "missing")})
+
+
+def test_unknown_and_removed_variables_are_reported():
+    env = {f"{ENV_PREFIX}API_KY": "x", f"{ENV_PREFIX}MIN_PEAK_RATIO": "4", f"{ENV_PREFIX}ENV_FILE": "none", "OTHER": "1"}
+    notes = Settings.load(dotenv=False, env=env).notes
+    assert len(notes) == 2
+    assert "AUDIOFP_API_KY has no effect: did you mean AUDIOFP_API_KEY?" in notes
+    assert any("AUDIOFP_MIN_PEAK_RATIO" in n and "AUDIOFP_MIN_SCORE" in n for n in notes)
+
+
+def test_open_server_is_refused_unless_only_this_machine_can_reach_it():
+    def load(**kw) -> Settings:
+        return Settings.load(dotenv=False, env={}, **kw)
+
+    for allowed in (load(), load(host="localhost"), load(host="::1"), load(host="0.0.0.0", api_key="k"), load(host="0.0.0.0", allow_unauthenticated=True)):
+        allowed.check_exposure()
+    for refused in (load(host="0.0.0.0"), load(host="192.168.1.5"), load(profile="production", host="127.0.0.1")):
+        with pytest.raises(ConfigurationError, match="AUDIOFP_API_KEY"):
+            refused.check_exposure()
+    with pytest.raises(ConfigurationError, match="WSGI"):
+        load().check_exposure(any_address=True)

@@ -13,6 +13,7 @@ import pytest
 from fingerprint.config import Settings
 from fingerprint.storage import MemoryStore, SQLiteStore, TrackRecord, create_storage, normalize_tags, validate_track_changes
 from fingerprint.storage.base import META_SIGNATURE
+from fingerprint.storage.hash_index import HashIndex
 from fingerprint.utils.exceptions import FingerprintCompatibilityError, NotFoundError, StorageError, ValidationError
 
 POSTGRES_DSN = os.environ.get("AUDIOFP_TEST_POSTGRES_DSN")
@@ -163,6 +164,13 @@ def test_meta_and_fingerprint_compat(store):
     assert store.get_meta(META_SIGNATURE) == "sig-a"  # initialize() never re-stamps by itself, that takes an explicit db reset
 
 
+def test_tag_counts(store):
+    store.add_track(_track("a", tags=["demo", "music"]), *_hashes(51, 3))
+    store.add_track(_track("b", tags=["demo"]), *_hashes(52, 3))
+    store.add_track(_track("c"), *_hashes(53, 3))
+    assert store.tag_counts() == {"demo": 2, "music": 1}
+
+
 def test_helpers():
     assert normalize_tags(" A, b,,A ") == ["a", "b"]
     assert normalize_tags(["X", "x", " y "]) == ["x", "y"]
@@ -254,15 +262,137 @@ def test_sqlite_batched_writes_are_searchable_and_flushed(tmp_path):
     assert store.pending_rows == 10
     store.delete_track(gone.track_id)
     assert store.pending_rows == 0
+    assert store.get_track(big.track_id) is not None
     store.close()
-    # a batch that never reached the disk (simulated crash) is repaired on the next open
-    conn = sqlite3.connect(str(tmp_path / "batch.db"))
-    conn.execute("UPDATE tracks SET flushed=0 WHERE ref=?", (big.ref,))
+
+
+def _crash(store: SQLiteStore) -> None:
+    """End a store the way a killed process does: what is in memory is gone, and the lock is given up."""
+    store._pending = HashIndex()
+    store.close()
+
+
+def test_sqlite_returns_the_tracks_a_crash_lost(tmp_path):
+    path = str(tmp_path / "crash.db")
+    store = SQLiteStore(path, write_batch_rows=1_000)
+    safe = store.add_track(_track("safe"), *_hashes(100, 1500))
+    lost = store.add_track(_track("lost", tags=["keep"], filepath="/x/lost.wav"), *_hashes(101, 100))
+    assert store.pending_rows == 100
+    _crash(store)
+
+    reopened = SQLiteStore(path, write_batch_rows=1_000)
+    (found,) = reopened.recover()
+    assert (found.track_id, found.title, found.tags, found.filepath) == (lost.track_id, "lost", ["keep"], "/x/lost.wav")
+    assert reopened.get_track(safe.track_id) is not None and reopened.get_track(lost.track_id) is None
+    assert reopened.recover() == []  # they are handed out once
+    reopened.close()
+
+
+def test_sqlite_second_process_leaves_the_buffer_of_the_first_alone(tmp_path):
+    """`audiofp stats` next to a running server used to delete every track the server had not written yet."""
+    path = str(tmp_path / "shared.db")
+    server = SQLiteStore(path, write_batch_rows=10_000)
+    buffered = server.add_track(_track("buffered"), *_hashes(110, 500))
+    assert server.pending_rows == 500
+
+    other = SQLiteStore(path, write_batch_rows=10_000)
+    assert other.recover() == [] and other.get_track(buffered.track_id) is not None
+    direct = other.add_track(_track("direct"), *_hashes(111, 500))
+    assert other.pending_rows == 0  # without the lock it writes straight to disk
+    assert set(server.query_hashes(np.unique(_hashes(111, 500)[0]))[1].tolist()) == {direct.ref}
+    other.close()
+
+    server.close()
+    reopened = SQLiteStore(path)
+    assert reopened.count_tracks() == 2 and reopened.recover() == []
+    assert set(reopened.query_hashes(np.unique(_hashes(110, 500)[0]))[1].tolist()) == {buffered.ref}
+    reopened.close()
+
+
+def test_sqlite_tracks_stay_searchable_during_a_flush(tmp_path):
+    store = SQLiteStore(str(tmp_path / "flush.db"))
+    hashes, times = _hashes(120, 300_000)
+    store.add_track(_track("big"), hashes, times)
+    probe = np.unique(hashes[:500])
+    expected = np.unique(store.query_hashes(probe)[0]).size
+    flush = threading.Thread(target=store.flush)
+    flush.start()
+    seen = []
+    while flush.is_alive():
+        seen.append(np.unique(store.query_hashes(probe)[0]).size)
+    flush.join()
+    seen.append(np.unique(store.query_hashes(probe)[0]).size)
+    assert store.pending_rows == 0 and set(seen) == {expected}
+    store.close()
+
+
+def test_hash_index_against_a_plain_list():
+    rng = np.random.default_rng(3)
+    index, rows = HashIndex(), []
+    for ref in range(1, 200):
+        n = int(rng.integers(0, 60))
+        hashes, times = rng.integers(0, 500, n), rng.integers(0, 1000, n)
+        index.add(ref, hashes, times)
+        rows += [(int(h), ref, int(t)) for h, t in zip(hashes, times)]
+        if ref % 3 == 0:
+            gone = int(rng.integers(1, ref + 1))
+            index.remove([gone])
+            rows = [row for row in rows if row[1] != gone]
+        if ref % 20 == 0:
+            wanted = np.unique(rng.integers(0, 500, 100))
+            at, refs, times = index.snapshot().lookup(wanted)
+            assert sorted(zip(wanted[at].tolist(), refs.tolist(), times.tolist())) == sorted(r for r in rows if r[0] in set(wanted.tolist()))
+    assert index.rows == len(rows) and len(index._segments) < 12
+    hashes, refs, times = index.rows_by_hash()
+    assert (np.diff(hashes) >= 0).all() and sorted(zip(hashes.tolist(), refs.tolist(), times.tolist())) == sorted(rows)
+
+
+def test_sqlite_refs_are_never_reused(tmp_path):
+    store = SQLiteStore(str(tmp_path / "refs.db"))
+    first = store.add_track(_track("a"), *_hashes(130, 5))
+    last = store.add_track(_track("b"), *_hashes(131, 5))
+    store.delete_track(last.track_id)
+    assert store.add_track(_track("c"), *_hashes(132, 5)).ref > last.ref > first.ref
+    store.clear()
+    assert store.add_track(_track("d"), *_hashes(133, 5)).ref > last.ref + 1
+    store.close()
+
+
+def test_sqlite_deleted_fingerprints_are_removed_later(tmp_path, monkeypatch):
+    from fingerprint.storage import sqlite_store
+
+    monkeypatch.setattr(sqlite_store, "PURGE_MIN_ROWS", 0)
+    monkeypatch.setattr(sqlite_store, "PURGE_SHARE", 0.6)
+    store = SQLiteStore(str(tmp_path / "purge.db"), write_batch_rows=0)
+    tracks = [store.add_track(_track(f"t{i}"), *_hashes(140 + i, 100)) for i in range(4)]
+    rows = lambda: store._conn().execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0]  # noqa: E731
+
+    store.delete_track(tracks[0].track_id)
+    assert rows() == 400 and store.count_tracks() == 3
+    assert store.query_hashes(np.unique(_hashes(140, 100)[0]))[0].size == 0  # a search doesn't see them any more
+    assert store.purge_deleted() == 100 and rows() == 300
+
+    store.delete_tracks([tracks[1].track_id, tracks[2].track_id])  # two thirds of what is there, so it is worth it at once
+    assert rows() == 100
+    store.close()
+
+
+def test_sqlite_upgrades_a_v3_database(tmp_path):
+    path = tmp_path / "v3.db"
+    conn = sqlite3.connect(path)
+    for statement in SQLiteStore._SCHEMA_V2 + SQLiteStore._SCHEMA_V3:
+        conn.execute(statement)
+    conn.execute("INSERT INTO tracks (ref, track_id, title, num_hashes, indexed_at) VALUES (7, 'old', 'Old track', 1, 1.0)")
+    conn.execute("INSERT INTO fingerprints VALUES (42, 7, 3)")
+    conn.execute("PRAGMA user_version=3")
     conn.commit()
     conn.close()
-    reopened = SQLiteStore(str(tmp_path / "batch.db"), write_batch_rows=1_000)
-    assert reopened.get_track(big.track_id) is None and reopened.get_track(small.track_id) is not None
-    reopened.close()
+    store = SQLiteStore(str(path))
+    old = store.get_track("old")
+    assert old.title == "Old track" and old.signature == ""
+    assert store.query_hashes(np.array([42]))[1].tolist() == [7]
+    assert store.add_track(_track("new"), *_hashes(150, 3)).ref == 8
+    store.close()
 
 
 def test_sqlite_common_hash_cap(tmp_path):

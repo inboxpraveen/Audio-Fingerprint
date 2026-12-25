@@ -1,0 +1,8 @@
+# Only what the image is built from
+*
+!requirements.txt
+!pyproject.toml
+!README.md
+!LICENSE
+!fingerprint
+**/__pycache__

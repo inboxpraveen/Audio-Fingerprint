@@ -1,13 +1,15 @@
 """The ``audiofp`` command line interface.
 
-    audiofp serve                       # start the web UI + API
+    audiofp demo ./demo                 # write some recordings to try things with
     audiofp index ./recordings          # index a folder (with progress bar)
     audiofp search clip.wav             # identify a clip
-    audiofp search call.wav --mode occurrences
+    audiofp scan ./calls --out report.csv   # which indexed patterns are in which files, and where
+    audiofp serve                       # start the web UI + API
     audiofp tracks list --q "jingle"
     audiofp stats
     audiofp doctor                      # check dependencies, ffmpeg, storage, config
     audiofp config                      # show effective configuration
+    audiofp reindex                     # after an upgrade or a change of fingerprint settings
     audiofp db reset --yes              # wipe the fingerprint database
 
 Also available as ``python -m fingerprint`` and (for compatibility) ``python run.py``.
@@ -16,6 +18,7 @@ Also available as ``python -m fingerprint`` and (for compatibility) ``python run
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import os
@@ -23,6 +26,8 @@ import platform
 import signal
 import sys
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import __version__, formats
@@ -60,8 +65,32 @@ def _runtime(args: argparse.Namespace, **extra: Any):
     from .api.runtime import Runtime
 
     settings = _settings_from_args(args, **extra)
-    configure_logging(settings.log_level if not getattr(args, "quiet", False) else "WARNING", settings.log_format, None)
+    # A command prints its result. The log only shows up when something is wrong or somebody asks for it.
+    configure_logging(settings.log_level if getattr(args, "log_level", None) else "WARNING", settings.log_format, None)
+    for note in settings.notes:
+        logger.warning(note)
     return Runtime(settings)
+
+
+def _confirm(question: str) -> bool:
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def _media_files(targets: list[str], recursive: bool) -> list[str] | None:
+    """Files and folders from the command line as a list of media files. None if one of them doesn't exist."""
+    from .indexing import find_media_files
+
+    paths: list[str] = []
+    for target in targets:
+        target = os.path.abspath(os.path.expanduser(target))
+        if os.path.isdir(target):
+            paths.extend(find_media_files(target, recursive=recursive))
+        elif os.path.isfile(target):
+            paths.append(target)
+        else:
+            print(f"error: {target} does not exist", file=sys.stderr)
+            return None
+    return paths
 
 
 def _print_json(data: Any) -> None:
@@ -101,6 +130,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .api.app import create_app
 
     settings = _settings_from_args(args, host=args.host, port=args.port)
+    settings.check_exposure()
     app = create_app(settings=settings)
     _install_shutdown_signals()
     try:
@@ -110,28 +140,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _serve(app: Any, settings: Settings, args: argparse.Namespace) -> int:
-    host, port = settings.host, settings.port
-    server = args.server
-    if server == "auto":
-        server = "flask" if settings.profile == "development" else "waitress"
+    from waitress import serve as waitress_serve
 
+    host, port = settings.host, settings.port
     url_host = "localhost" if host in ("0.0.0.0", "::", "127.0.0.1") else host
     print(f"\n  AudioFP {__version__} ({settings.profile}, storage={settings.storage_type})")
     print(f"  UI:   http://{url_host}:{port}/")
     print(f"  API:  http://{url_host}:{port}/api/v1   (docs: /docs)")
-    if host == "0.0.0.0":
-        print("  Listening on all interfaces" + ("" if settings.api_key else " without an API key. Set AUDIOFP_API_KEY if other machines can reach this port"))
-    print()
+    if not settings.is_loopback:
+        print(f"  Listening on {host}" + ("" if settings.api_key else " without an API key. Everyone who can reach the port can read and delete everything"))
+    print("  Stop it with Ctrl+C\n", flush=True)
 
-    if server == "flask":
-        app.run(host=host, port=port, debug=settings.debug and not settings.is_production, threaded=True, use_reloader=False)
-        return EXIT_OK
-    try:
-        from waitress import serve as waitress_serve
-    except ImportError:
-        print("waitress is not installed (pip install waitress). Falling back to Flask's development server.", file=sys.stderr)
-        app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
-        return EXIT_OK
     waitress_serve(
         app,
         host=host,
@@ -145,43 +164,210 @@ def _serve(app: Any, settings: Settings, args: argparse.Namespace) -> int:
 
 
 def cmd_index(args: argparse.Namespace) -> int:
-    from .indexing import find_media_files, print_progress
-    from .indexing.progress import ProgressTracker
-
+    paths = _media_files(args.paths, recursive=not args.no_recursive)
+    if paths is None:
+        return EXIT_USAGE
+    if not paths:
+        print("No supported media files found.", file=sys.stderr)
+        return EXIT_ERROR
     rt = _runtime(args, index_workers=args.workers)
     try:
-        paths: list[str] = []
-        for target in args.paths:
-            target = os.path.abspath(os.path.expanduser(target))
-            if os.path.isdir(target):
-                paths.extend(find_media_files(target, recursive=not args.no_recursive))
-            elif os.path.isfile(target):
-                paths.append(target)
-            else:
-                print(f"error: {target} does not exist", file=sys.stderr)
-                return EXIT_USAGE
-        if not paths:
-            print("No supported media files found.", file=sys.stderr)
-            return EXIT_ERROR
+        lost = rt.storage.recover()
+        if lost:
+            print(f"Indexing {len(lost)} track(s) again that were lost when AudioFP was killed ...", file=sys.stderr)
+            rt.indexer.reindex_tracks(lost, progress=_progress_bar(args))
         print(f"Indexing {len(paths)} file(s) with {rt.settings.effective_index_workers} worker(s) into {rt.storage.backend_name} storage ...", file=sys.stderr)
-        tracker = ProgressTracker(total=len(paths))
-
-        def on_progress(_path, _outcome, trk):
-            if not args.quiet:
-                print_progress(trk.snapshot())
-
-        summary = rt.indexer.index_paths(paths, tags=args.tags, source="cli", progress=on_progress, tracker=tracker)
+        summary = rt.indexer.index_paths(paths, tags=args.tags, source="cli", progress=_progress_bar(args))
         if args.json:
             _print_json(summary.to_dict())
         else:
-            print(f"\nDone in {summary.elapsed_sec:.1f}s: {summary.indexed} indexed, {summary.duplicates} duplicate(s) skipped, {summary.failed} failed.")
-            for err in summary.errors[:20]:
-                print(f"  ! {os.path.basename(err['file'])}: {err['error']}")
-            if len(summary.errors) > 20:
-                print(f"  ... and {len(summary.errors) - 20} more (use --json for the full list)")
+            print(f"Done in {summary.elapsed_sec:.1f}s: {summary.indexed} indexed, {summary.duplicates} duplicate(s) skipped, {summary.failed} failed.")
+            _print_errors(summary.errors)
         return EXIT_OK if summary.failed == 0 else EXIT_ERROR
     finally:
         rt.close()
+
+
+def _progress_bar(args: argparse.Namespace) -> Callable[..., None]:
+    from .indexing import print_progress
+
+    def on_progress(_path: str, _outcome: Any, tracker: Any) -> None:
+        if not args.quiet and sys.stderr.isatty():
+            print_progress(tracker.snapshot())
+
+    return on_progress
+
+
+def _print_errors(errors: list[dict[str, Any]]) -> None:
+    for err in errors[:20]:
+        print(f"  ! {os.path.basename(err['file'])}: {err['error']}")
+    if len(errors) > 20:
+        print(f"  ... and {len(errors) - 20} more")
+
+
+def cmd_reindex(args: argparse.Namespace) -> int:
+    """Fingerprint every track again from its original file, keeping ids, titles, tags and metadata."""
+    settings = _settings_from_args(args, index_workers=args.workers)
+    rt = _runtime(args, index_workers=args.workers, fingerprint_compat="ignore")
+    signature = settings.fingerprint_signature()
+    try:
+        records = rt.storage.recover() + rt.storage.list_tracks(limit=0)[0]
+        outdated = [r for r in records if args.all or r.signature != signature]
+        gone = [r for r in outdated if not r.filepath or not os.path.isfile(r.filepath)]
+        missing = {r.track_id for r in gone}
+        todo = [r for r in outdated if r.track_id not in missing]
+        print(f"{len(records)} track(s) in the library, {len(todo)} to index again, {len(gone)} without their original file.")
+        for record in gone[:10]:
+            print(f"  ? {record.title or record.filename}: {record.filepath or 'no path stored'}")
+        if len(gone) > 10:
+            print(f"  ... and {len(gone) - 10} more")
+        summary = rt.indexer.reindex_tracks(todo, progress=_progress_bar(args))
+        if todo:
+            print(f"Done in {summary.elapsed_sec:.1f}s: {summary.indexed} indexed again, {summary.failed} failed.")
+            _print_errors(summary.errors)
+        left = [r.track_id for r in rt.storage.list_tracks(limit=0)[0] if r.signature != signature]
+        if left and args.drop_missing:
+            print(f"Removed {rt.storage.delete_tracks(left)} track(s) that could not be indexed again.")
+            left = []
+        if left:
+            print(
+                f"\n{len(left)} track(s) still have old fingerprints, so the library stays locked. Put their files back and run this again, "
+                "or run `audiofp reindex --drop-missing` to remove those tracks."
+            )
+            return EXIT_ERROR
+        rt.storage.stamp(signature, settings.fingerprint_params())
+        print("The library is up to date.")
+        return EXIT_OK
+    finally:
+        rt.close()
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    from .demo import write_demo
+
+    folder = os.path.abspath(os.path.expanduser(args.folder))
+    if os.path.isdir(folder) and os.listdir(folder):
+        print(f"error: {folder} is not empty", file=sys.stderr)
+        return EXIT_USAGE
+    write_demo(folder)
+    print(
+        f"""Wrote some generated recordings to {folder}
+
+  patterns/      things to look for: a disclaimer, hold music and so on
+  calls/         phone calls that contain some of them
+  clip.wav       five seconds of one call, to be identified
+  expected.csv   what is really in the calls
+
+Try this:
+
+  audiofp index "{os.path.join(folder, "patterns")}" --tags demo
+  audiofp search "{os.path.join(folder, "clip.wav")}"
+  audiofp scan "{os.path.join(folder, "calls")}"
+  audiofp serve"""
+    )
+    return EXIT_OK
+
+
+SCAN_COLUMNS = ("file", "duration", "pattern", "tags", "start", "end", "score", "confidence", "quality")
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Search with every file in occurrences mode and collect the results in one table."""
+    from .api.responses import format_search
+
+    paths = _media_files(args.paths, recursive=not args.no_recursive)
+    if paths is None:
+        return EXIT_USAGE
+    if not paths:
+        print("No supported media files found.", file=sys.stderr)
+        return EXIT_ERROR
+    workers = args.workers or min(4, os.cpu_count() or 1)
+    rt = _runtime(args, max_concurrent_searches=workers, server_threads=2 * workers + 2)
+
+    def search(path: str) -> dict[str, Any]:
+        options = {"mode": "occurrences", "top_k": rt.settings.max_top_k, "min_score": args.min_score, "tag": args.tag}
+        return format_search(rt.search_file(path, filename=os.path.basename(path), **options))
+
+    def try_search(path: str) -> dict[str, Any] | str:
+        try:
+            return search(path)
+        except AudioFPError as exc:
+            return exc.message
+
+    rows: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    absent: list[tuple[str, str]] = []
+    found_in: dict[str, int] = {}
+    try:
+        if rt.storage.count_tracks() == 0:
+            print("The library is empty. Index the patterns to look for first: audiofp index ./patterns", file=sys.stderr)
+            return EXIT_ERROR
+        # A name nobody has would be reported as missing in every file. That is a typing mistake, not a finding.
+        patterns = rt.storage.list_tracks(tag=args.tag, limit=0)[0]
+        if not patterns:
+            print(f"error: no track in the library has the tag '{args.tag}'", file=sys.stderr)
+            return EXIT_USAGE
+        known = {(p.title or p.filename).lower() for p in patterns} | {tag for p in patterns for tag in p.tags}
+        unknown = [wanted for wanted in args.expect or [] if wanted.lower() not in known]
+        if unknown:
+            print(f"error: nothing in the library is called or tagged {', '.join(map(repr, unknown))}. See: audiofp tracks list", file=sys.stderr)
+            return EXIT_USAGE
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for done, (path, result) in enumerate(zip(paths, pool.map(try_search, paths)), 1):
+                if not args.quiet and sys.stderr.isatty():
+                    print(f"\r{done}/{len(paths)} files", end="\n" if done == len(paths) else "", file=sys.stderr, flush=True)
+                if isinstance(result, str):
+                    errors.append({"file": path, "error": result})
+                    continue
+                names: set[str] = set()
+                for match in result["matches"]:
+                    name = match["display_name"]
+                    names |= {name.lower(), *match["tags"]}
+                    found_in[name] = found_in.get(name, 0) + 1
+                    for hit in match["occurrences"]:
+                        rows.append(
+                            {
+                                "file": path,
+                                "duration": round(result["query"]["duration_sec"], 1),
+                                "pattern": name,
+                                "tags": ",".join(match["tags"]),
+                                "start": round(hit["query_start_sec"], 1),
+                                "end": round(hit["query_end_sec"], 1),
+                                "score": hit["score"],
+                                "confidence": hit["confidence"],
+                                "quality": hit["quality"],
+                            }
+                        )
+                absent += [(path, wanted) for wanted in args.expect or [] if wanted.lower() not in names]
+    finally:
+        rt.close()
+
+    rows.sort(key=lambda row: (paths.index(row["file"]), row["start"]) if len(paths) < 2000 else (row["file"], row["start"]))
+    if args.out:
+        with open(args.out, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, SCAN_COLUMNS)
+            writer.writeheader()
+            writer.writerows({key: _csv_safe(value) for key, value in row.items()} for row in rows)
+    if args.json:
+        _print_json({"files": len(paths), "occurrences": rows, "absent": [{"file": p, "expected": w} for p, w in absent], "errors": errors})
+    else:
+        if not args.out:
+            for row in rows:
+                print(
+                    f"{os.path.basename(row['file'])}  {_fmt_time(row['start'])}-{_fmt_time(row['end'])}  {row['pattern']}  ({row['quality']}, score {row['score']:g})"
+                )
+        print(f"\n{len(paths)} file(s), {len(rows)} occurrence(s)" + (f", written to {args.out}" if args.out else ""))
+        for name, count in sorted(found_in.items(), key=lambda item: (-item[1], item[0])):
+            print(f"  {name}: in {count} of {len(paths)}")
+        for path, wanted in absent:
+            print(f"  missing in {os.path.basename(path)}: {wanted}")
+        _print_errors(errors)
+    return EXIT_ERROR if absent or errors else EXIT_OK
+
+
+def _csv_safe(value: Any) -> Any:
+    """File names and titles come from outside. A leading = or similar would be a formula to a spreadsheet."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -198,9 +384,9 @@ def cmd_search(args: argparse.Namespace) -> int:
             filename=os.path.basename(path),
             mode=args.mode,
             top_k=args.top_k,
+            min_score=args.min_score,
             min_confidence=args.min_confidence,
-            min_aligned_hashes=args.min_aligned,
-            min_peak_ratio=args.min_peak_ratio,
+            tag=args.tag,
         )
         payload = format_search(result)
         if args.json:
@@ -209,21 +395,21 @@ def cmd_search(args: argparse.Namespace) -> int:
         q = payload["query"]
         print(f"Query: {q['filename']}  {q['duration_sec']}s, {q['num_peaks']} peaks, {q['num_hashes']} hashes  ({payload['processing_time_ms']} ms)")
         if not payload["found"]:
-            print("No match above the thresholds. Try a longer clip, or lower --min-confidence / --min-peak-ratio.")
+            print("No match. Try a longer clip, or a lower --min-score.")
             return EXIT_ERROR
         for i, m in enumerate(payload["matches"], 1):
             name = m.get("display_name") or m["filename"]
-            print(f"\n{i}. {name}  [{m['quality']}]  confidence={m['confidence']:.3f}  aligned={m['aligned_hashes']}  peak_ratio={m['peak_ratio']}")
+            print(f"\n{i}. {name}  [{m['quality']}]  score {m['score']:g}, confidence {100 * m['confidence']:.0f}%")
             if m.get("artist"):
                 print(f"   artist: {m['artist']}")
             for o in m["occurrences"]:
                 if o["offset_sec"] >= 0:
                     print(
-                        f"   - query {_fmt_time(o['query_start_sec'])}-{_fmt_time(o['query_end_sec'])} matches track at {_fmt_time(o['track_start_sec'])}-{_fmt_time(o['track_end_sec'])} (aligned {o['aligned_hashes']}, {o['quality']})"
+                        f"   the clip is at {_fmt_time(o['track_start_sec'])}-{_fmt_time(o['track_end_sec'])} in the track ({o['quality']}, score {o['score']:g})"
                     )
                 else:
                     print(
-                        f"   - track content found in query at {_fmt_time(o['query_start_sec'])}-{_fmt_time(o['query_end_sec'])} (track {_fmt_time(o['track_start_sec'])}-{_fmt_time(o['track_end_sec'])}; aligned {o['aligned_hashes']}, {o['quality']})"
+                        f"   the track is at {_fmt_time(o['query_start_sec'])}-{_fmt_time(o['query_end_sec'])} in the clip ({o['quality']}, score {o['score']:g})"
                     )
         return EXIT_OK
     finally:
@@ -252,11 +438,9 @@ def cmd_tracks(args: argparse.Namespace) -> int:
             _print_json(format_track(record, include_path=True))
             return EXIT_OK
         if args.tracks_cmd == "delete":
-            if not args.yes:
-                answer = input(f"Delete {len(args.track_ids)} track(s)? [y/N] ").strip().lower()
-                if answer not in ("y", "yes"):
-                    print("Aborted.")
-                    return EXIT_ERROR
+            if not args.yes and not _confirm(f"Delete {len(args.track_ids)} track(s)?"):
+                print("Aborted.")
+                return EXIT_ERROR
             deleted = rt.storage.delete_tracks(args.track_ids)
             print(f"Deleted {deleted} track(s).")
             return EXIT_OK
@@ -274,7 +458,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
         if args.json:
             _print_json(data)
         else:
-            print(f"Storage:        {data['storage_type']}" + (f" ({data['db_path']})" if data.get("db_path") else ""))
+            print(f"Storage:        {data['storage_type']}" + (f" ({os.path.abspath(data['db_path'])})" if data.get("db_path") else ""))
             print(f"Tracks:         {data['total_tracks']}")
             print(f"Hashes:         {data['total_hashes']:,}")
             print(f"Audio indexed:  {_fmt_time(data['total_duration_sec'])} (h:mm:ss)")
@@ -289,6 +473,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Check the environment and print one line per check: ok, warn or FAIL."""
+    from importlib.metadata import version as installed_version
+
     from .core.decoder import ffmpeg_info
 
     problems = 0
@@ -320,10 +506,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ("soxr", "soxr"),
         ("flask", "flask"),
         ("flask_cors", "flask-cors"),
+        ("waitress", "waitress"),
     ):
         try:
             mod = __import__(module)
-            version = getattr(mod, "__version__", "")
+            version = installed_version(label.split()[0])
             extra = ""
             if module == "soundfile":
                 extra = f", libsndfile {mod.__libsndfile_version__}"
@@ -334,15 +521,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             ok(f"{label} {version}{extra}")
         except Exception as exc:
             fail(f"{label} missing or broken: {exc}")
-    try:
-        import waitress  # noqa: F401
 
-        ok("waitress (production server)")
-    except ImportError:
-        warn("waitress not installed: `audiofp serve --profile production` will fall back to Flask's dev server")
+    settings: Settings | None = None
+    config_error = ""
+    try:
+        settings = _settings_from_args(args)
+    except AudioFPError as exc:
+        config_error = exc.message
 
     print("\nffmpeg")
-    ff = ffmpeg_info()
+    ff = ffmpeg_info(settings.ffmpeg_binary if settings else "ffmpeg")
     if ff.available:
         ok(f"ffmpeg {ff.version or ''} at {ff.path}")
     else:
@@ -352,12 +540,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"       native audio formats: {', '.join(formats.describe_formats()['native_audio'])}")
 
     print("\nConfiguration")
-    try:
-        settings = _settings_from_args(args)
+    if settings is None:
+        fail(f"configuration error: {config_error}")
+    else:
+        for note in settings.notes:
+            warn(note)
         ok(f"profile={settings.profile} storage={settings.storage_type} data_dir={os.path.abspath(settings.data_dir)}")
         ok(f"fingerprint signature {settings.fingerprint_signature()} ({', '.join(f'{k}={v}' for k, v in settings.fingerprint_params().items())})")
-        if settings.is_production and not settings.api_key:
-            warn("production profile without AUDIOFP_API_KEY: anyone who can reach the port can use the API")
+        try:
+            settings.check_exposure()
+        except AudioFPError as exc:
+            warn(f"`audiofp serve` would not start: {exc.message}")
+        if settings.allow_unauthenticated and not settings.api_key:
+            warn("AUDIOFP_ALLOW_UNAUTHENTICATED is on: anyone who can reach the port can read and delete everything")
         if settings.is_production and settings.allow_directory_indexing and not settings.index_roots:
             warn("directory indexing is effectively disabled in production until AUDIOFP_INDEX_ROOTS is set")
         for label, path in (("data dir", settings.data_dir), ("upload dir", settings.upload_dir_resolved)):
@@ -375,9 +570,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         free = free_space_bytes(settings.data_dir)
         if free is not None:
             (ok if free > 1024**3 else warn)(f"free disk space: {human_size(free)}")
-    except AudioFPError as exc:
-        fail(f"configuration error: {exc.message}")
-        settings = None
 
     print("\nStorage")
     if settings is not None:
@@ -407,13 +599,15 @@ def cmd_config(args: argparse.Namespace) -> int:
         if args.json:
             _print_json(rows)
             return EXIT_OK
-        print("| Setting | Environment variable | Type | Default | Description |")
-        print("|---|---|---|---|---|")
+        section = None
         for r in rows:
+            if r["section"] != section:
+                section = r["section"]
+                print(f"\n## {section}\n\n| Variable | Default | |\n|---|---|---|")
             default = r["default"]
-            default_str = "" if default in ("", [], None) else f"`{default}`"
-            flag = " *(fingerprint)*" if r["fingerprint"] else ""
-            print(f"| `{r['name']}` | `{r['env']}` | {r['type']} | {default_str} | {r['help']}{flag} |")
+            shown = str(default).lower() if isinstance(default, bool) else default
+            default_str = "" if default in ("", [], None) else f"`{shown}`"
+            print(f"| `{r['env']}` | {default_str} | {r['help']}{' (*)' if r['fingerprint'] else ''} |")
         return EXIT_OK
     settings = _settings_from_args(args)
     data = settings.public_dict()
@@ -433,16 +627,13 @@ def cmd_db(args: argparse.Namespace) -> int:
 
     settings = _settings_from_args(args)
     if args.db_cmd == "reset":
-        if not args.yes:
-            answer = input(f"This deletes EVERY track and fingerprint in the {settings.storage_type} store. Continue? [y/N] ").strip().lower()
-            if answer not in ("y", "yes"):
-                print("Aborted.")
-                return EXIT_ERROR
+        if not args.yes and not _confirm(f"This deletes EVERY track and fingerprint in the {settings.storage_type} store. Continue?"):
+            print("Aborted.")
+            return EXIT_ERROR
         store = create_storage(settings, check_compat=False)
         try:
             store.clear()
-            store.set_meta("fingerprint_signature", settings.fingerprint_signature())
-            store.set_meta("fingerprint_params", json.dumps(settings.fingerprint_params(), sort_keys=True))
+            store.stamp(settings.fingerprint_signature(), settings.fingerprint_params())
             if hasattr(store, "vacuum"):
                 store.vacuum()
         finally:
@@ -500,8 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", parents=[common], help="Start the web UI and REST API")
     p.add_argument("--host", help="Bind address (default from config, 127.0.0.1 in development)")
     p.add_argument("--port", type=int, help="Port (default 5000)")
-    p.add_argument("--server", choices=("auto", "flask", "waitress"), default="auto", help="auto = flask in development, waitress otherwise")
-    p.add_argument("--threads", type=int, help="Waitress worker threads")
+    p.add_argument("--threads", type=int, help="Worker threads (default from config, 8)")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("index", parents=[common], help="Index files or folders")
@@ -516,11 +706,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("clip")
     p.add_argument("--mode", choices=("identify", "occurrences"), default=None)
     p.add_argument("--top-k", type=int)
+    p.add_argument("--min-score", type=float, help="How much evidence a match needs (default from config, 12)")
     p.add_argument("--min-confidence", type=float)
-    p.add_argument("--min-aligned", type=int)
-    p.add_argument("--min-peak-ratio", type=float)
+    p.add_argument("--tag", help="Only search tracks with this tag")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("scan", parents=[common], help="Find every indexed pattern in many files and write a report")
+    p.add_argument("paths", nargs="+", help="Files and/or directories to search in")
+    p.add_argument("--out", metavar="FILE", help="Write the occurrences to this CSV file")
+    p.add_argument(
+        "--expect", action="append", metavar="NAME", help="A title or tag every file should contain. Files without it are listed and the exit code is 1"
+    )
+    p.add_argument("--tag", help="Only look for tracks with this tag")
+    p.add_argument("--min-score", type=float)
+    p.add_argument("--workers", type=int, help="Files searched at the same time")
+    p.add_argument("--no-recursive", action="store_true", help="Do not descend into sub-folders")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("demo", help="Write generated recordings to try AudioFP with")
+    p.add_argument("folder")
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("reindex", parents=[common], help="Fingerprint the whole library again after an upgrade or a settings change")
+    p.add_argument("--all", action="store_true", help="Also tracks that are already up to date")
+    p.add_argument("--drop-missing", action="store_true", help="Remove tracks whose original file is gone or unreadable")
+    p.add_argument("--workers", type=int, help="Parallel fingerprint workers")
+    p.set_defaults(func=cmd_reindex)
 
     p = sub.add_parser("tracks", parents=[common], help="List, show or delete tracks")
     parser.set_defaults(_subparsers={})

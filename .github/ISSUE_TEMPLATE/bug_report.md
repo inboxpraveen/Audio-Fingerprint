@@ -1,23 +1,23 @@
 ---
 name: Bug report
-about: Something does not work as documented
+about: Something doesn't work the way the documentation says
 labels: bug
 ---
 
-**What happened**
+**What did you do, and what happened?**
 
-**What you expected**
+**What did you expect?**
 
-**Steps to reproduce**
-1.
-2.
+**Output of `audiofp doctor`**
 
-**Environment** (paste the output of `audiofp doctor`)
+```text
 
 ```
+
+**Lines from the log** (errors show a request id, look for it in the log and remove anything private)
+
+```text
+
 ```
 
-**Logs / request id** (errors from the API include a `request_id`; the matching server log line has it in brackets)
-
-```
-```
+**For a wrong or missing match:** the output of `audiofp search clip.wav --min-score 6 --json`

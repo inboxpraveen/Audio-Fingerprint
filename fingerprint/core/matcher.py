@@ -1,51 +1,55 @@
-"""Offset-histogram matching (Wang 2003) with two search modes.
+"""Finding a query in the library by voting on time offsets (Wang 2003), with a local alignment score.
 
-Every hash shared between the query and an indexed track "votes" for a time
-offset, the track frame minus the query frame. Audio that really is the same
-lines up at one offset and produces a sharp spike in the vote histogram.
-Unrelated audio with chance hash collisions produces a flat, noisy histogram.
+Every hash the query shares with a track votes for a time offset: track frame minus query frame. Audio that
+really is the same lines up at one offset, unrelated audio scatters its votes. So far that is the textbook
+method. The hard part is deciding when a pile of votes is big enough, and simply counting them is not good
+enough. One chord that two songs happen to share produces dozens of hashes that all agree, in a single
+instant, and an hour-long call collects a few stray votes at every offset there is.
 
-Three scores are computed per candidate.
+What tells a real match apart is that its evidence keeps coming for as long as the audio lasts. The score
+is built on that:
 
-``aligned_hashes``
-    Number of distinct query hashes voting for the best offset, after merging
-    the neighbouring bins within ``offset_tolerance_frames`` on either side
-    (a clip rarely starts exactly on a frame boundary). Raw votes would let a
-    sustained tone fake an alignment, because it repeats one hash for many
-    frames. Counting distinct hashes neutralises that.
+1. The votes for one offset are laid out along the query and cut into slots of about half a second.
+2. A slot earns one point per distinct hash, up to ``SLOT_CAP``. No single instant can win on its own. A hash
+   counts once per offset, so a held note doesn't earn points again and again.
+3. Hashes that any other offset would have got as well don't count. Two songs in the same key and tempo agree a
+   little at every beat, and the best of those offsets looks like a match until you see the thirty others that
+   are nearly as good. So each slot is compared with a rival: the 30th best offset of the same track at that
+   moment. Only the hashes beyond ``RIVAL_FACTOR`` times the rival's earn points. A prompt that is played ten
+   times in one recording has nine good rivals and then nothing, so it isn't affected. Very dense agreement
+   (``DENSE`` hashes per point) counts either way, because a loop really does match in many places.
+4. Every slot costs ``SLOT_COST``, whether it has votes or not.
+5. The score is the best total over any stretch of consecutive slots.
+
+Step 5 is a local alignment. It finds where the shared audio starts and ends, it ignores strays far away from
+it, and it works the same for a 3 second clip, for a jingle inside a one hour call and for two calls that only
+share their hold music.
+
+A full slot is worth ``SLOT_CAP - SLOT_COST`` = 5 points. One word spoken by the same voice, or one chord, can
+straddle two slots and score 10, so ``min_score`` is 12 by default: a match needs a third slot. Real matches of
+three seconds or more usually get past 15.
+
+Each match reports
+
+``score``
+    The total from step 5. Grows with the length and the quality of the match.
 ``confidence``
-    ``aligned_hashes / distinct query hashes inside the matched span``,
-    clamped to [0, 1]. It says how much of the query region that overlaps the
-    track is explained by the alignment. Normalising by the matched region
-    keeps the score meaningful in three cases. It works for a short clip
-    against a long track, for a short indexed pattern found in a long
-    recording, and for two long recordings that share a segment.
-``peak_ratio``
-    ``aligned_hashes / mean votes per non-empty offset bin away from the
-    spike``, which is how sharp the spike is. Chance matches sit around 3 to 9
-    whatever the library size. True matches are usually well above 10.
+    0 to 1. The share of the matched stretch in which hashes agree, scaled down when the score is too low
+    to be sure (below ``SURE_SCORE``).
+``aligned_hashes``
+    How many distinct hashes agree within the matched stretch.
 
-Modes:
-
-``identify``
-    Best alignment per track, the classic clip identification.
-``occurrences``
-    Every spike above the thresholds per track. Use it to find all the places
-    a jingle, a disclaimer or a hold-music pattern appears, which is the
-    building block for QA-style pattern search on call recordings. Offsets can
-    be negative. A negative offset means the indexed track starts after the
-    query does, so the track's content is found inside the query at
-    ``-offset`` (index short patterns, search with a long recording).
-
-Every occurrence carries the span of query frames covered by its aligned
-hashes, so callers can report that pattern X covers 30.0 to 34.0 s of a
-recording.
+There are two modes. ``identify`` returns the best alignment per track. ``occurrences`` returns every alignment
+that scores high enough, for finding all the places a jingle, a disclaimer or hold music turns up. Offsets are
+signed. A negative one means that the track starts after the query does, so the track's audio was found inside
+the query at ``-offset``. That is the usual case when short patterns are indexed and whole calls are searched.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -61,30 +65,34 @@ logger = logging.getLogger(__name__)
 
 MODES = ("identify", "occurrences")
 
-# A real alignment spans time, so the aligned hashes must come from at least this
-# many distinct query frames. Guards against one shared instant (a chord, a click)
-# producing many simultaneous hash hits.
-MIN_ALIGNED_FRAMES = 3
+SLOT_SECONDS = 0.5
+SLOT_CAP = 6
+SLOT_COST = 1.0
+RIVAL_RANK = 30  # in long recordings one per RIVAL_SPACING seconds, because there a prompt can turn up more often
+RIVAL_SPACING = 15
+RIVAL_FACTOR = 3
+RIVAL_WIDTH = 4  # frames; offsets closer than this are the same alignment
+DENSE = 6
 
-# Offset bins with at least this many smoothed votes count as potential alignments
-# and are left out of the background estimate. This is a constant on purpose:
-# lowering min_aligned_hashes must not quietly change how peak_ratio is measured.
-SPIKE_VOTES = 10
+# A score from which a match is beyond doubt. Used to scale confidence and for the "strong" label.
+SURE_SCORE = 25.0
+LIKELY_SCORE = 14.0
 
-# Upper bound on offset bins examined per track when looking for occurrences. Very
-# repetitive material (hold music, synthetic tones) can produce thousands of bins
-# above the vote floor. The strongest bins are examined first, so the cap doesn't
-# lose real matches.
-MAX_CANDIDATE_BINS = 400
+# Upper bound on the alignments examined in detail per track. Very repetitive material (hold music, test tones)
+# lines up with itself at thousands of offsets. The best ones are examined first.
+MAX_ALIGNMENTS_PER_TRACK = 300
+
+# Votes scored at a time. Bounds the memory of the scoring step.
+SCORE_BLOCK = 2_000_000
 
 
 @dataclass
 class Occurrence:
     offset_frames: int  # track frame minus query frame at this alignment
-    aligned_hashes: int
+    score: float
     confidence: float
-    peak_ratio: float
-    query_start_frames: int  # first / last query frame with an aligned hash (outliers trimmed)
+    aligned_hashes: int
+    query_start_frames: int  # first and last query frame of the matched stretch
     query_end_frames: int
 
     @property
@@ -99,38 +107,48 @@ class Occurrence:
 @dataclass
 class TrackMatch:
     track_ref: int
-    aligned_hashes: int
-    confidence: float
-    peak_ratio: float
-    offset_frames: int
-    matched_rows: int
-    occurrences: list[Occurrence] = field(default_factory=list)
+    occurrences: list[Occurrence]  # best first, the others in order of time
     track: TrackRecord | None = None
 
     @property
     def best(self) -> Occurrence:
         return self.occurrences[0]
 
+    @property
+    def score(self) -> float:
+        return self.best.score
+
+    @property
+    def confidence(self) -> float:
+        return self.best.confidence
+
+    @property
+    def aligned_hashes(self) -> int:
+        return self.best.aligned_hashes
+
+    @property
+    def offset_frames(self) -> int:
+        return self.best.offset_frames
+
 
 @dataclass
 class MatchOptions:
     mode: str = "identify"
     top_k: int = 5
-    min_aligned_hashes: int = 10
-    min_confidence: float = 0.02
-    min_peak_ratio: float = 12.0
+    min_score: float = 12.0
+    min_confidence: float = 0.0
     offset_tolerance_frames: int = 1
-    max_occurrences_per_track: int = 25
+    max_occurrences_per_track: int = 100
     max_rows_per_hash: int = 2000
     max_search_votes: int = 5_000_000
+    tag: str | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings, **overrides: Any) -> MatchOptions:
         opts = cls(
             top_k=settings.top_k,
-            min_aligned_hashes=settings.min_aligned_hashes,
+            min_score=settings.min_score,
             min_confidence=settings.min_confidence,
-            min_peak_ratio=settings.min_peak_ratio,
             offset_tolerance_frames=settings.offset_tolerance_frames,
             max_occurrences_per_track=settings.max_occurrences_per_track,
             max_rows_per_hash=settings.max_rows_per_hash,
@@ -141,44 +159,16 @@ class MatchOptions:
                 setattr(opts, key, value)
         if opts.mode not in MODES:
             raise MatchingError(f"mode must be one of {MODES}", code="validation_error", http_status=400)
+        if not (math.isfinite(float(opts.min_score)) and math.isfinite(float(opts.min_confidence))):
+            raise MatchingError("thresholds must be finite numbers", code="validation_error", http_status=400)
+        if opts.tag is not None:
+            opts.tag = opts.tag.strip().lower() or None  # the way tags are stored
         opts.top_k = max(1, min(int(opts.top_k), settings.max_top_k))
-        opts.min_aligned_hashes = max(1, int(opts.min_aligned_hashes))
+        opts.min_score = max(1.0, float(opts.min_score))
         opts.min_confidence = min(1.0, max(0.0, float(opts.min_confidence)))
-        opts.min_peak_ratio = max(0.0, float(opts.min_peak_ratio))
         opts.offset_tolerance_frames = max(0, int(opts.offset_tolerance_frames))
         opts.max_occurrences_per_track = max(1, int(opts.max_occurrences_per_track))
         return opts
-
-
-@dataclass
-class _Votes:
-    """All votes of one candidate track."""
-
-    ref: int
-    offsets: np.ndarray  # track frame minus query frame, per vote
-    qtimes: np.ndarray  # query anchor frame per vote
-    qhashes: np.ndarray  # query hash value per vote
-
-
-@dataclass
-class _QueryIndex:
-    """Query hashes sorted by anchor time, for distinct-hash counting inside a span."""
-
-    times: np.ndarray
-    hashes: np.ndarray
-
-    def distinct_in_span(self, start: int, end: int) -> int:
-        lo = int(np.searchsorted(self.times, start, side="left"))
-        hi = int(np.searchsorted(self.times, end, side="right"))
-        return _count_distinct(self.hashes[lo:hi]) if hi > lo else 0
-
-
-def _count_distinct(values: np.ndarray) -> int:
-    """Number of distinct values (sort + diff; several times faster than np.unique on large arrays)."""
-    if values.size == 0:
-        return 0
-    ordered = np.sort(values)
-    return int(np.count_nonzero(np.diff(ordered))) + 1
 
 
 @dataclass
@@ -197,235 +187,352 @@ class MatchDiagnostics:
         return self.__dict__.copy()
 
 
+@dataclass
+class _Votes:
+    """Every vote of a search, sorted by track and then by offset."""
+
+    bins: np.ndarray  # distinct (track, offset) keys, ascending
+    starts: np.ndarray  # first vote of each bin
+    counts: np.ndarray
+    qtimes: np.ndarray  # query frame per vote
+    qhashes: np.ndarray  # index of the query hash per vote
+    span: int  # key = track_ref * span + offset + base
+    base: int
+    frames: int  # one more than the last query frame that has a vote
+    hash_ids: int
+
+    def ref(self, i: int | np.ndarray) -> Any:
+        return self.bins[i] // self.span
+
+    def offset(self, i: int) -> int:
+        return int(self.bins[i] % self.span) - self.base
+
+
+@dataclass
+class _Rivals:
+    """The level a match has to rise above, per track and slot. Only levels above zero are stored."""
+
+    refs: np.ndarray  # ascending
+    slots: int
+    keys: np.ndarray  # position in refs * slots + slot, ascending
+    levels: np.ndarray
+
+    def at(self, refs: np.ndarray, slot: np.ndarray) -> np.ndarray:
+        if self.keys.size == 0:
+            return np.zeros(slot.size, dtype=np.int64)
+        wanted = np.searchsorted(self.refs, refs) * self.slots + slot
+        i = np.minimum(np.searchsorted(self.keys, wanted), self.keys.size - 1)
+        return np.where(self.keys[i] == wanted, self.levels[i], 0)
+
+    def of_track(self, ref: int) -> np.ndarray:
+        """Levels of one track, for every slot of the query."""
+        out = np.zeros(self.slots, dtype=np.int64)
+        start = int(np.searchsorted(self.refs, ref)) * self.slots
+        a, b = np.searchsorted(self.keys, [start, start + self.slots])
+        out[self.keys[a:b] - start] = self.levels[a:b]
+        return out
+
+
+def _points(heard: np.ndarray, level: np.ndarray | int) -> np.ndarray:
+    """What a slot earns for *heard* distinct hashes when it has to beat *level*."""
+    return np.minimum(np.maximum(heard - level, heard / DENSE), SLOT_CAP)
+
+
 class Matcher:
-    """Match a query :class:`Fingerprint` against a storage backend."""
+    """Match a query :class:`Fingerprint` against a storage backend. Holds no state, so threads can share one."""
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.last_diagnostics = MatchDiagnostics()
+        self.frame_rate = settings.sample_rate / settings.hop_length
+        self.slot_frames = max(1, round(SLOT_SECONDS * self.frame_rate))
 
     def match(self, query: Fingerprint, store: StorageBackend, options: MatchOptions | None = None) -> list[TrackMatch]:
+        return self.search(query, store, options)[0]
+
+    def search(self, query: Fingerprint, store: StorageBackend, options: MatchOptions | None = None) -> tuple[list[TrackMatch], MatchDiagnostics]:
+        """Like :meth:`match`, and also returns what it took."""
         opts = options or MatchOptions.from_settings(self.settings)
-        diag = self.last_diagnostics = MatchDiagnostics(query_hashes=query.num_hashes)
-        if query.num_hashes == 0:
-            return []
+        diag = MatchDiagnostics(query_hashes=query.num_hashes)
+        hashes, times = query.lookup
+        if hashes.size == 0:
+            return [], diag
+        votes = self._collect_votes(hashes, times, store, opts, diag)
+        if votes is None:
+            return [], diag
 
-        # Sort the query by hash so each DB row can be joined to its query anchors with searchsorted.
-        order = np.argsort(query.hashes, kind="stable")
-        q_hashes_sorted = query.hashes[order]
-        q_times_sorted = query.hash_times.astype(np.int64)[order]
-        unique_hashes = np.unique(q_hashes_sorted)
+        results = self._score(votes, opts, diag)
+        results.sort(key=lambda m: (m.score, m.aligned_hashes), reverse=True)
+        if opts.tag:
+            results = self._only_tagged(results, store, opts)
+        else:
+            results = results[: opts.top_k]
+            records = store.get_tracks_by_ref([m.track_ref for m in results])
+            for match in results:
+                match.track = records.get(match.track_ref)
+        # a track deleted while this search was running has no record any more
+        return [m for m in results if m.track is not None], diag
 
-        store_stats: dict = {}
-        db_hashes, db_refs, db_times = store.query_hashes(unique_hashes, max_rows_per_hash=opts.max_rows_per_hash or None, stats=store_stats)
+    @staticmethod
+    def _only_tagged(results: list[TrackMatch], store: StorageBackend, opts: MatchOptions) -> list[TrackMatch]:
+        kept: list[TrackMatch] = []
+        for start in range(0, len(results), 200):
+            page = results[start : start + 200]
+            records = store.get_tracks_by_ref([m.track_ref for m in page])
+            for match in page:
+                match.track = records.get(match.track_ref)
+                if match.track is not None and opts.tag in match.track.tags:
+                    kept.append(match)
+                    if len(kept) == opts.top_k:
+                        return kept
+        return kept
+
+    # ------------------------------------------------------------------ votes
+    def _collect_votes(self, hashes: np.ndarray, times: np.ndarray, store: StorageBackend, opts: MatchOptions, diag: MatchDiagnostics) -> _Votes | None:
+        """Look the query up and turn every shared hash into a vote for (track, offset)."""
+        # The same hash at the same frame can come from two probes. It is one observation.
+        width = int(times.max()) + 1
+        packed = np.unique(hashes.astype(np.int64) * width + times) if hashes.max() < (1 << 62) // width else None
+        if packed is not None:
+            q_hashes, q_times = packed // width, (packed % width).astype(np.int32)
+        else:  # pragma: no cover (needs a query of several days)
+            order = np.argsort(hashes, kind="stable")
+            q_hashes, q_times = hashes[order], times[order].astype(np.int32)
+        first = np.flatnonzero(np.concatenate(([True], q_hashes[1:] != q_hashes[:-1])))
+        unique = q_hashes[first]
+        per_hash = np.diff(np.concatenate((first, [q_hashes.size])))
+
+        stats: dict = {}
+        db_hashes, db_refs, db_times = store.query_hashes(unique, max_rows_per_hash=opts.max_rows_per_hash or None, stats=stats)
         diag.db_rows = int(db_hashes.size)
-        diag.skipped_common_hashes = int(store_stats.get("skipped_hashes", 0))
+        diag.skipped_common_hashes = int(stats.get("skipped_hashes", 0))
         if db_hashes.size == 0:
-            return []
+            return None
 
-        # Join: every DB row x every query anchor sharing its hash.
-        left = np.searchsorted(q_hashes_sorted, db_hashes, side="left")
-        right = np.searchsorted(q_hashes_sorted, db_hashes, side="right")
-        counts = right - left
-        if opts.max_search_votes and int(counts.sum()) > opts.max_search_votes:
-            # Drop the most vote-heavy hashes until the join fits the budget (they carry the least information).
-            keep = self._cap_votes(db_hashes, counts, opts.max_search_votes)
+        which = np.searchsorted(unique, db_hashes)  # query hash of every row
+        repeat = per_hash[which]
+        if opts.max_search_votes and int(repeat.sum()) > opts.max_search_votes:
+            keep = self._cap_votes(which, repeat, unique.size, opts.max_search_votes)
             diag.dropped_for_vote_cap = int(np.count_nonzero(~keep))
-            db_hashes, db_refs, db_times, counts, left = db_hashes[keep], db_refs[keep], db_times[keep], counts[keep], left[keep]
+            db_refs, db_times, which, repeat = db_refs[keep], db_times[keep], which[keep], repeat[keep]
             logger.warning(
                 "Search vote cap hit: dropped %d rows of very common hashes (raise AUDIOFP_MAX_SEARCH_VOTES to keep them)", diag.dropped_for_vote_cap
             )
-        total = int(counts.sum())
+        total = int(repeat.sum())
         diag.votes = total
         if total == 0:
-            return []
-        rep_refs = np.repeat(db_refs.astype(np.int64), counts)
-        rep_db_times = np.repeat(db_times.astype(np.int64), counts)
-        within = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
-        q_index = np.repeat(left, counts) + within
-        rep_q_times = q_times_sorted[q_index]
-        rep_q_hashes = q_hashes_sorted[q_index]
-        offsets = rep_db_times - rep_q_times
+            return None
 
-        # Group votes by track.
-        group_order = np.argsort(rep_refs, kind="stable")
-        refs_sorted = rep_refs[group_order]
-        boundaries = np.flatnonzero(np.diff(refs_sorted)) + 1
-        starts = np.concatenate(([0], boundaries))
-        ends = np.concatenate((boundaries, [refs_sorted.size]))
-        diag.candidate_tracks = int(starts.size)
+        # Join: every stored row with every query frame that has its hash.
+        row = np.repeat(np.arange(which.size, dtype=np.int32), repeat)
+        within = np.arange(total) - np.repeat(np.cumsum(repeat) - repeat, repeat)
+        votes_hash = which[row].astype(np.int32)
+        votes_time = q_times[first[votes_hash] + within]
+        offsets = db_times[row].astype(np.int64) - votes_time
 
-        # Vectorised prefilter: a track can only pass if some offset bin could reach
-        # min_aligned_hashes after +/- tolerance smoothing. It runs over all tracks at once, so a
-        # big library full of chance coincidences costs only a few numpy calls.
-        offsets_sorted = offsets[group_order]
-        span = int(offsets_sorted.max() - offsets_sorted.min()) + 1
-        keys = refs_sorted * span + (offsets_sorted - int(offsets_sorted.min()))
-        _bins, bin_counts = np.unique(keys, return_counts=True)
-        bin_refs = _bins // span
-        bin_starts = np.concatenate(([0], np.flatnonzero(np.diff(bin_refs)) + 1))
-        max_raw_per_track = np.maximum.reduceat(bin_counts, bin_starts)
-        # Bins are ordered by (ref, offset), so the per-track maxima line up with ``starts``/``ends``.
-        possible = max_raw_per_track * (2 * opts.offset_tolerance_frames + 1) >= opts.min_aligned_hashes
-
-        time_order = np.argsort(query.hash_times, kind="stable")
-        qindex = _QueryIndex(query.hash_times.astype(np.int64)[time_order], query.hashes[time_order])
-
-        results: list[TrackMatch] = []
-        for s, e in zip(starts[possible].tolist(), ends[possible].tolist()):
-            ref = int(refs_sorted[s])
-            diag.scored_tracks += 1
-            sel = group_order[s:e]
-            votes = _Votes(ref, offsets[sel], rep_q_times[sel], rep_q_hashes[sel])
-            match = self._score_track(votes, qindex, opts)
-            if match is not None:
-                results.append(match)
-        if not results:
-            return []
-
-        results.sort(key=lambda m: (m.aligned_hashes, m.peak_ratio), reverse=True)
-        results = results[: opts.top_k]
-        records = store.get_tracks_by_ref([m.track_ref for m in results])
-        for match in results:
-            match.track = records.get(match.track_ref)
-        return results
+        tolerance = opts.offset_tolerance_frames
+        base = tolerance - int(offsets.min())
+        span = int(offsets.max()) + base + tolerance + 1  # the padding keeps neighbouring tracks out of reach
+        keys = db_refs[row].astype(np.int64) * span + offsets + base
+        del row, within, offsets
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+        starts = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))
+        counts = np.diff(np.concatenate((starts, [total])))
+        votes = _Votes(keys[starts], starts, counts, votes_time[order], votes_hash[order], span, base, int(q_times.max()) + 1, unique.size)
+        refs = votes.ref(slice(None))
+        diag.candidate_tracks = int(np.count_nonzero(np.diff(refs))) + 1
+        return votes
 
     @staticmethod
-    def _cap_votes(db_hashes: np.ndarray, counts: np.ndarray, budget: int) -> np.ndarray:
-        """Boolean mask keeping DB rows so that the total join size stays within *budget*.
-
-        Rows are grouped by hash; the hashes contributing the most votes are dropped first.
-        """
-        uniq, inverse = np.unique(db_hashes, return_inverse=True)
-        per_hash = np.bincount(inverse, weights=counts).astype(np.int64)
-        order = np.argsort(per_hash, kind="stable")  # lightest hashes first
-        cumulative = np.cumsum(per_hash[order])
-        allowed = np.zeros(uniq.size, dtype=bool)
-        allowed[order[cumulative <= budget]] = True
-        return allowed[inverse]
+    def _cap_votes(which: np.ndarray, repeat: np.ndarray, n_hashes: int, budget: int) -> np.ndarray:
+        """Mask of the rows to keep so that the join stays within *budget*. The hashes with the most votes go first, they say the least."""
+        per_hash = np.bincount(which, weights=repeat, minlength=n_hashes).astype(np.int64)
+        order = np.argsort(per_hash, kind="stable")
+        allowed = np.zeros(n_hashes, dtype=bool)
+        allowed[order[np.cumsum(per_hash[order]) <= budget]] = True
+        return allowed[which]
 
     # ------------------------------------------------------------------ scoring
-    @staticmethod
-    def _smoothed_histogram(offsets: np.ndarray, tolerance: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return (bins, raw_counts, smoothed_counts) with +/- tolerance bins merged."""
-        bins, raw = np.unique(offsets, return_counts=True)
-        if tolerance <= 0 or bins.size == 1:
-            return bins, raw, raw.astype(np.int64)
-        smoothed = raw.astype(np.int64).copy()
-        for delta in range(1, tolerance + 1):
-            for sign in (-1, 1):
-                shifted = bins + sign * delta
-                idx = np.minimum(np.searchsorted(bins, shifted), bins.size - 1)
-                hit = bins[idx] == shifted
-                smoothed[hit] += raw[idx[hit]]
-        return bins, raw, smoothed
-
-    @staticmethod
-    def _background(bins: np.ndarray, raw: np.ndarray, smoothed: np.ndarray, best_offset: int, tolerance: int) -> float:
-        """Average votes per non-empty offset bin away from every candidate spike (floor 1).
-
-        The best spike and every bin that could itself be an alignment (smoothed
-        votes >= SPIKE_VOTES) are excluded, along with a few frames around them,
-        because those bins hold the match and its jitter votes. Noise shifts
-        peaks by a frame or two. In a clean library nearly every vote sits on
-        the true offset, and a pattern that occurs several times produces
-        several spikes. A plain mean over all bins would be dominated by the
-        matches themselves and hide them.
-        """
-        exclusion = 2 * tolerance + 2
-        strong = np.union1d(bins[smoothed >= SPIKE_VOTES], np.array([best_offset], dtype=bins.dtype))
-        # Distance from each bin to the nearest strong bin (strong is sorted because bins is).
-        idx = np.searchsorted(strong, bins)
-        left = strong[np.maximum(idx - 1, 0)]
-        right = strong[np.minimum(idx, strong.size - 1)]
-        nearest = np.minimum(np.abs(bins - left), np.abs(bins - right))
-        away = nearest > exclusion
-        if not away.any():
-            return 1.0
-        return max(1.0, float(raw[away].mean()))
-
-    def _score_track(self, votes: _Votes, qindex: _QueryIndex, opts: MatchOptions) -> TrackMatch | None:
-        bins, raw, smoothed = self._smoothed_histogram(votes.offsets, opts.offset_tolerance_frames)
-        best_i = int(np.argmax(smoothed))
-        # Raw votes bound the distinct count, so this is a cheap early rejection.
-        if int(smoothed[best_i]) < opts.min_aligned_hashes:
-            return None
-        background = self._background(bins, raw, smoothed, int(bins[best_i]), opts.offset_tolerance_frames)
-        occurrences = self._find_occurrences(votes, bins, smoothed, background, qindex, opts)
-        if not occurrences:
-            return None
-        best = occurrences[0]
-        return TrackMatch(
-            track_ref=votes.ref,
-            aligned_hashes=best.aligned_hashes,
-            confidence=best.confidence,
-            peak_ratio=best.peak_ratio,
-            offset_frames=best.offset_frames,
-            matched_rows=int(votes.offsets.size),
-            occurrences=occurrences,
-        )
-
-    @staticmethod
-    def _find_occurrences(votes: _Votes, bins, smoothed, background: float, qindex: _QueryIndex, opts: MatchOptions) -> list[Occurrence]:
-        """Strongest spikes first. A spike is dropped only if it re-matches the same query audio and the same track audio.
-
-        Cost is bounded. Only bins whose raw vote count could pass the thresholds
-        are examined (raw votes bound the distinct-hash count), at most
-        MAX_CANDIDATE_BINS of them. Each candidate reads its votes from a
-        sorted-offset slice without scanning every vote of the track.
-        """
-        limit = opts.max_occurrences_per_track if opts.mode == "occurrences" else 1
-        tol = opts.offset_tolerance_frames
-        # Cheap upper-bound filter: smoothed raw votes >= distinct aligned hashes.
-        floor = max(opts.min_aligned_hashes, int(np.ceil(opts.min_peak_ratio * background)))
-        candidate_idx = np.flatnonzero(smoothed >= floor)
-        if candidate_idx.size == 0:
+    def _score(self, votes: _Votes, opts: MatchOptions, diag: MatchDiagnostics) -> list[TrackMatch]:
+        tolerance = opts.offset_tolerance_frames
+        # The votes of a bin and its neighbours are one contiguous run, because the bins are sorted.
+        first = np.searchsorted(votes.bins, votes.bins - tolerance, side="left")
+        last = np.searchsorted(votes.bins, votes.bins + tolerance, side="right") - 1
+        lo = votes.starts[first]
+        hi = votes.starts[last] + votes.counts[last]
+        # A slot costs at least SLOT_COST, so fewer votes than this can't reach the threshold. This one line
+        # rules out almost the whole library.
+        candidates = np.flatnonzero(hi - lo >= opts.min_score + SLOT_COST)
+        if candidates.size == 0:
             return []
-        order = candidate_idx[np.argsort(smoothed[candidate_idx], kind="stable")[::-1]][:MAX_CANDIDATE_BINS]
+        lo, hi = lo[candidates], hi[candidates]
+        diag.scored_tracks = int(np.unique(votes.ref(candidates)).size)
 
-        # Votes sorted by offset so each candidate bin is a contiguous slice.
-        by_offset = np.argsort(votes.offsets, kind="stable")
-        off_sorted = votes.offsets[by_offset]
-        qt_sorted = votes.qtimes[by_offset]
-        qh_sorted = votes.qhashes[by_offset]
+        # Once without looking at rivals, which is quick and an upper bound, and then properly for what is left.
+        good = np.flatnonzero(self._score_runs(votes, lo, hi) >= opts.min_score)
+        if good.size == 0:
+            return []
+        candidates, lo, hi = candidates[good], lo[good], hi[good]
+        rivals = self._rivals(votes, np.unique(votes.ref(candidates)))
+        scores = self._score_runs(votes, lo, hi, rivals, votes.ref(candidates))
+        good = np.flatnonzero(scores >= opts.min_score)
+        if good.size == 0:
+            return []
+        refs = votes.ref(candidates[good])
+        good = good[np.lexsort((-scores[good], refs))]  # by track, best first
+        refs = np.sort(refs)
+        edges = np.concatenate(([0], np.flatnonzero(np.diff(refs)) + 1, [refs.size]))
+        results = []
+        for a, b in zip(edges[:-1].tolist(), edges[1:].tolist()):
+            picked = good[a : min(b, a + MAX_ALIGNMENTS_PER_TRACK)]
+            ref = int(refs[a])
+            occurrences = self._occurrences(votes, [(int(candidates[i]), int(lo[i]), int(hi[i])) for i in picked], rivals.of_track(ref), opts)
+            if occurrences:
+                results.append(TrackMatch(ref, occurrences))
+        return results
 
+    def _rivals(self, votes: _Votes, refs: np.ndarray) -> _Rivals:
+        """The number of votes a match has to beat, for every track in *refs* and every slot."""
+        slots = votes.frames // self.slot_frames + 1
+        lo = votes.starts[np.searchsorted(votes.bins, refs * votes.span)]
+        last = np.searchsorted(votes.bins, (refs + 1) * votes.span) - 1
+        sizes = votes.starts[last] + votes.counts[last] - lo
+        index = np.repeat(lo - (np.cumsum(sizes) - sizes), sizes) + np.arange(int(sizes.sum()))
+        track = np.repeat(np.arange(refs.size, dtype=np.int64), sizes)
+        offset = np.repeat(votes.bins % votes.span, votes.counts)[index]
+        length = np.maximum.reduceat(offset + votes.qtimes[index], np.cumsum(sizes) - sizes) - votes.base  # last track frame with a vote
+        ranks = np.maximum(RIVAL_RANK, length // int(RIVAL_SPACING * self.frame_rate))
+        bin_of = offset // RIVAL_WIDTH
+        offsets = votes.span // RIVAL_WIDTH + 1
+        cell, count = np.unique((track * slots + votes.qtimes[index] // self.slot_frames) * offsets + bin_of, return_counts=True)
+        where = cell // offsets
+        order = np.lexsort((-count, where))
+        where, count = where[order], count[order]
+        first = np.flatnonzero(np.concatenate(([True], where[1:] != where[:-1])))
+        rank = first + ranks[where[first] // slots] - 1
+        enough = rank < where.size
+        enough[enough] = where[rank[enough]] == where[first[enough]]
+        # One vote is what any offset gets by chance and says nothing about the material.
+        level = count[rank[enough]] - 1
+        keep = level > 0
+        return _Rivals(refs, slots, where[first[enough]][keep], RIVAL_FACTOR * level[keep])
+
+    def _score_runs(self, votes: _Votes, lo: np.ndarray, hi: np.ndarray, rivals: _Rivals | None = None, refs: np.ndarray | None = None) -> np.ndarray:
+        """:meth:`_score_block` in pieces of bounded size."""
+        scores = np.empty(lo.size)
+        total = np.cumsum(hi - lo)
+        start = 0
+        while start < lo.size:
+            done = int(total[start - 1]) if start else 0
+            stop = max(start + 1, int(np.searchsorted(total, done + SCORE_BLOCK, side="right")))
+            scores[start:stop] = self._score_block(votes, lo[start:stop], hi[start:stop], rivals, None if refs is None else refs[start:stop])
+            start = stop
+        return scores
+
+    def _score_block(self, votes: _Votes, lo: np.ndarray, hi: np.ndarray, rivals: _Rivals | None, refs: np.ndarray | None) -> np.ndarray:
+        """Best local alignment score of every candidate ``[lo, hi)`` run of votes."""
+        sizes = hi - lo
+        candidate = np.repeat(np.arange(lo.size, dtype=np.int64), sizes)
+        index = np.repeat(lo - (np.cumsum(sizes) - sizes), sizes) + np.arange(int(sizes.sum()))
+        # Each hash counts once per candidate, at the first place it is heard. Sorting (candidate, hash, time)
+        # packed into one integer is much faster than a lexsort.
+        frames, hash_ids = votes.frames, votes.hash_ids
+        packed = (candidate * hash_ids + votes.qhashes[index]) * frames + votes.qtimes[index]
+        packed.sort()
+        identity = packed // frames
+        packed = packed[np.concatenate(([True], identity[1:] != identity[:-1]))]
+        slots_total = frames // self.slot_frames + 1
+        where = (packed // frames // hash_ids) * slots_total + (packed % frames) // self.slot_frames
+        where, heard = np.unique(where, return_counts=True)
+        candidate, slot = where // slots_total, where % slots_total
+        points = _points(heard, rivals.at(refs[candidate], slot) if rivals is not None and refs is not None else 0)
+        # Best run of slots: gain so far minus the lowest gain at any earlier start, all candidates at once.
+        gain = np.cumsum(points)
+        ends = gain - SLOT_COST * slot
+        begins = gain - points - SLOT_COST * slot
+        separation = float(begins.max() - begins.min()) + 1.0  # shifts each candidate below the one before, which resets the running minimum
+        lowest = np.minimum.accumulate(begins - separation * candidate) + separation * candidate
+        first = np.flatnonzero(np.concatenate(([True], candidate[1:] != candidate[:-1])))
+        return np.maximum.reduceat(ends - lowest - SLOT_COST, first)
+
+    def _occurrences(self, votes: _Votes, candidates: list[tuple[int, int, int]], rivals: np.ndarray, opts: MatchOptions) -> list[Occurrence]:
+        """Turn the best alignments of one track into occurrences, leaving out repeats of the same event."""
+        limit = opts.max_occurrences_per_track if opts.mode == "occurrences" else 1
+        slack = 2 * opts.offset_tolerance_frames + 1
         kept: list[Occurrence] = []
-        for i in order:
-            offset = int(bins[i])
-            lo = int(np.searchsorted(off_sorted, offset - tol, side="left"))
-            hi = int(np.searchsorted(off_sorted, offset + tol, side="right"))
-            aligned = _count_distinct(qh_sorted[lo:hi])
-            ratio = aligned / background
-            if aligned < opts.min_aligned_hashes or ratio < opts.min_peak_ratio:
-                continue
-            aligned_times = qt_sorted[lo:hi]
-            if _count_distinct(aligned_times) < MIN_ALIGNED_FRAMES:
-                continue  # one instant cannot be an alignment (e.g. the same chord in two recordings)
-            q_start, q_end = _robust_span(aligned_times)
-            conf = min(1.0, aligned / max(qindex.distinct_in_span(q_start, q_end), 1))
-            if conf < opts.min_confidence:
-                continue
-            candidate = Occurrence(offset, aligned, round(conf, 4), round(ratio, 2), q_start, q_end)
-            # Same event: an offset within the jitter window of a kept spike, or the same query
-            # region matched to the same track region.
-            if any(abs(offset - k.offset_frames) <= 2 * tol + 1 or _same_region(candidate, k) for k in kept):
-                continue
-            kept.append(candidate)
+        for bin_index, lo, hi in candidates:
+            offset = votes.offset(bin_index)
+            for found, evidence in self._describe(offset, votes.qtimes[lo:hi], votes.qhashes[lo:hi], rivals, opts):
+                if found.confidence < opts.min_confidence or _already_explained(found, evidence, kept, slack):
+                    continue
+                kept.append(found)
             if len(kept) >= limit:
                 break
-        if len(kept) > 1:
-            strongest = max(kept, key=lambda o: (o.aligned_hashes, o.peak_ratio))
-            rest = sorted((o for o in kept if o is not strongest), key=lambda o: o.offset_frames)
-            kept = [strongest] + rest
-        return kept
+        kept.sort(key=lambda o: o.score, reverse=True)
+        kept = kept[:limit]
+        return kept[:1] + sorted(kept[1:], key=lambda o: o.query_start_frames)
+
+    def _describe(self, offset: int, times: np.ndarray, hashes: np.ndarray, rivals: np.ndarray, opts: MatchOptions) -> list[tuple[Occurrence, np.ndarray]]:
+        """The matched stretches at one offset, each with the query frames of its votes.
+
+        There is more than one when the audio in between differs.
+        """
+        order = np.argsort(times, kind="stable")
+        times, hashes = times[order], hashes[order]
+        _, first = np.unique(hashes, return_index=True)
+        fresh = np.zeros(times.size, dtype=bool)
+        fresh[first] = True
+        slot = times // self.slot_frames
+        origin = int(slot[0])
+        slot = slot - origin
+        level = rivals[origin : origin + int(slot[-1]) + 1]
+        points = _points(np.bincount(slot[fresh], minlength=level.size), level) - SLOT_COST
+        # Where the stretch ends is decided on every vote, repeats included: a loop that plays three times
+        # in both recordings is one long match, even though the second round brings no new hashes.
+        pairs = np.unique(slot.astype(np.int64) * (int(hashes.max()) + 1) + hashes) // (int(hashes.max()) + 1)
+        heard = np.bincount(pairs, minlength=points.size)
+        extent = _points(heard, level) - SLOT_COST
+
+        found: list[tuple[Occurrence, np.ndarray]] = []
+        stack = [(0, points.size)]
+        while stack:
+            a, b = stack.pop()
+            if b - a < 1:
+                continue
+            s, e = _best_run(extent[a:b])
+            s, e = s + a, e + a
+            score = _best_total(points[s:e])
+            if extent[s:e].sum() < opts.min_score:
+                continue
+            stack += [(a, s), (e, b)]
+            if score < opts.min_score:
+                continue
+            i, j = np.searchsorted(slot, [s, e])
+            coverage = float(np.count_nonzero(heard[s:e])) / (e - s)
+            occurrence = Occurrence(
+                offset_frames=offset,
+                score=round(float(score), 1),
+                confidence=round(coverage * min(1.0, float(score) / SURE_SCORE), 3),
+                aligned_hashes=int(np.unique(hashes[i:j]).size),
+                query_start_frames=int(times[i]),
+                query_end_frames=int(times[j - 1]),
+            )
+            found.append((occurrence, times[i:j]))
+        return found
 
 
-def _robust_span(times: np.ndarray) -> tuple[int, int]:
-    """Frame span covered by the bulk of the votes (the 2nd to 98th percentile, which trims stray coincidences)."""
-    if times.size <= 20:
-        return int(times.min()), int(times.max())
-    lo, hi = np.percentile(times, [2, 98])
-    return int(lo), int(hi)
+def _best_run(values: np.ndarray) -> tuple[int, int]:
+    """``(start, end)`` of the consecutive values with the largest sum."""
+    total = np.concatenate(([0.0], np.cumsum(values)))
+    lowest = np.minimum.accumulate(total)
+    end = int(np.argmax(total[1:] - lowest[:-1])) + 1
+    start = int(np.argmin(total[:end]))
+    return start, end
+
+
+def _best_total(values: np.ndarray) -> float:
+    start, end = _best_run(values)
+    return float(values[start:end].sum())
 
 
 def _overlaps(a0: int, a1: int, b0: int, b1: int) -> bool:
@@ -433,21 +540,28 @@ def _overlaps(a0: int, a1: int, b0: int, b1: int) -> bool:
     inter = min(a1, b1) - max(a0, b0)
     if inter < 0:
         return False
-    shortest = max(1, min(a1 - a0, b1 - b0))
-    return inter / shortest > 0.5
+    return inter / max(1, min(a1 - a0, b1 - b0)) > 0.5
 
 
-def _same_region(a: Occurrence, b: Occurrence) -> bool:
-    """Same query audio matched to the same track audio, which is offset jitter of an occurrence we already have."""
-    return _overlaps(a.query_start_frames, a.query_end_frames, b.query_start_frames, b.query_end_frames) and _overlaps(
-        a.track_start_frames, a.track_end_frames, b.track_start_frames, b.track_end_frames
-    )
+def _already_explained(new: Occurrence, evidence: np.ndarray, kept: list[Occurrence], slack: int) -> bool:
+    """True when better occurrences already account for most of the votes behind *new*.
+
+    Music resembles itself a bar later, so next to every real occurrence there are weaker ones that match the same
+    query audio to nearly the same track audio. One of those can also lie across two real occurrences.
+    """
+    explained = np.zeros(evidence.size, dtype=bool)
+    for k in kept:
+        if abs(new.offset_frames - k.offset_frames) <= slack or _overlaps(
+            new.track_start_frames, new.track_end_frames, k.track_start_frames, k.track_end_frames
+        ):
+            explained |= (evidence >= k.query_start_frames) & (evidence <= k.query_end_frames)
+    return bool(explained.mean() > 0.5)
 
 
-def quality_label(confidence: float, peak_ratio: float) -> str:
-    """Human-friendly bucket used by the UI and CLI."""
-    if confidence >= 0.15 and peak_ratio >= 30:
+def quality_label(score: float) -> str:
+    """The label shown in the UI and the CLI."""
+    if score >= SURE_SCORE:
         return "strong"
-    if confidence >= 0.05 and peak_ratio >= 18:
+    if score >= LIKELY_SCORE:
         return "likely"
     return "weak"

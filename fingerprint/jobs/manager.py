@@ -3,8 +3,12 @@
 Long-running work (indexing uploads and folders) runs on a small thread pool
 with a fixed number of workers. Jobs are thread-safe and cancellable, keep a
 capped error list, and can be written out as JSON files so the history survives
-a restart. A job that was still running when the process died comes back as
-``interrupted``.
+a restart. A job that hadn't finished when its process ended comes back as
+``interrupted``, and the application can start it again (:meth:`JobManager.take_unfinished`).
+
+Several server processes may share one folder. Each holds a lock on a file named after itself, and every job
+says which process it belongs to. So a process can tell the jobs of a dead neighbour, which it takes over, from
+those of a live one, which it only shows.
 
 The manager knows nothing about storage and pulls in nothing beyond the standard
 library and the package's own utils, so other job types (re-indexing, exports,
@@ -24,7 +28,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..utils.exceptions import JobError, NotFoundError
+from ..utils.exceptions import ConflictError, JobError, NotFoundError
+from ..utils.files import ProcessLock, write_atomic
 from ..utils.logging import job_id_var
 
 logger = logging.getLogger(__name__)
@@ -63,6 +68,10 @@ class Job:
     error: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
     cancel_requested: bool = False
+    resume: dict[str, Any] | None = None  # what the application needs to start this job again; not shown to clients
+    worker: str = ""  # the process that runs it
+    attempts: int = 0  # times it was started and then not finished because the process died
+    _on_discard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
     _cancel_event: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
     _future: Future | None = field(default=None, repr=False, compare=False)
@@ -148,6 +157,9 @@ class Job:
             "error",
             "meta",
             "cancel_requested",
+            "resume",
+            "worker",
+            "attempts",
         ):
             if key in data and data[key] is not None:
                 setattr(job, key, data[key])
@@ -165,7 +177,9 @@ class JobManager:
         history_limit: int = 200,
         persist_dir: str | None = None,
         max_errors: int = 500,
+        max_queued: int = 1000,
     ):
+        self.max_queued = max(1, int(max_queued))
         self.max_concurrent_jobs = max(1, int(max_concurrent_jobs))
         self.history_limit = max(1, int(history_limit))
         self.persist_dir = persist_dir
@@ -175,16 +189,45 @@ class JobManager:
         self._executor = ThreadPoolExecutor(max_workers=self.max_concurrent_jobs, thread_name_prefix="audiofp-job")
         self._last_persist: dict[str, float] = {}
         self._closed = False
+        self.worker_id = uuid.uuid4().hex
+        self._worker_lock: ProcessLock | None = None
+        self._unfinished: list[Job] = []
+        self._seen_files: dict[str, float] = {}  # job files of other processes and when they last changed
+        self._last_scan = 0.0
         if persist_dir:
             os.makedirs(persist_dir, exist_ok=True)
+            self._worker_lock = ProcessLock(self._lock_path(self.worker_id))
+            self._worker_lock.acquire()
             self._load_history()
 
     # ------------------------------------------------------------------ submission
-    def submit(self, job_type: str, label: str, runner: Runner, *, total: int = 0, meta: dict[str, Any] | None = None) -> Job:
+    def submit(
+        self,
+        job_type: str,
+        label: str,
+        runner: Runner,
+        *,
+        total: int = 0,
+        meta: dict[str, Any] | None = None,
+        resume: dict[str, Any] | None = None,
+        on_discard: Callable[[], None] | None = None,
+        again: Job | None = None,
+    ) -> Job:
+        """Queue *runner*.
+
+        *resume* is stored with the job, for starting it again after a restart. Pass the unfinished job as *again*
+        then, and it keeps its id. *on_discard* is called if the job is cancelled before it ever ran.
+        """
         if self._closed:
-            raise JobError("Job manager is shutting down")
-        job = Job(type=job_type, label=label, total=total, meta=meta or {})
+            raise JobError("The server is shutting down", http_status=503)
+        job = Job(type=job_type, label=label, total=total, meta=meta or {}, resume=resume, worker=self.worker_id)
+        if again is not None:
+            job.id, job.created_at, job.attempts = again.id, again.created_at, again.attempts
+        job._on_discard = on_discard
         with self._lock:
+            waiting = sum(1 for j in self._jobs.values() if j.status == PENDING and j.worker == self.worker_id)
+            if again is None and waiting >= self.max_queued:
+                raise JobError(f"{waiting} jobs are already waiting. Try again when some of them are done.", code="queue_full", http_status=429)
             self._jobs[job.id] = job
             self._trim_history()
         self._persist(job, force=True)
@@ -196,20 +239,20 @@ class JobManager:
         token = job_id_var.set(job.id)
         try:
             if job.should_cancel():
-                job.update(status=CANCELLED, finished_at=time.time())
-                self._persist(job, force=True)
+                self._stopped(job)
                 return
-            job.update(status=RUNNING, started_at=time.time())
+            job.update(status=RUNNING, started_at=time.time(), attempts=job.attempts + 1)
             self._persist(job, force=True)
             result = runner(job)
             if job.should_cancel():
-                job.update(status=CANCELLED, result=result, finished_at=time.time())
+                self._stopped(job, ran=True)
+                job.update(result=result)
             else:
                 job.update(status=COMPLETED, result=result, finished_at=time.time())
             logger.info("Job %s %s in %.1fs", job.id, job.status, (job.finished_at or 0) - (job.started_at or 0))
         except JobCancelled:
-            job.update(status=CANCELLED, finished_at=time.time())
-            logger.info("Job %s cancelled", job.id)
+            self._stopped(job, ran=True)
+            logger.info("Job %s %s", job.id, job.status)
         except Exception as exc:
             logger.exception("Job %s failed", job.id)
             message = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
@@ -220,8 +263,18 @@ class JobManager:
                 self._trim_history()
             job_id_var.reset(token)
 
+    def _stopped(self, job: Job, ran: bool = False) -> None:
+        """Somebody cancelled the job, or the server is going down and the job can continue after the restart."""
+        if job.cancel_requested or not self._closed:
+            job.update(status=CANCELLED, finished_at=time.time())
+            if not ran and job._on_discard is not None:
+                job._on_discard()
+        else:
+            job.update(status=INTERRUPTED, error="The server was stopped before this job finished.", finished_at=time.time(), attempts=0)
+
     # ------------------------------------------------------------------ queries
     def get(self, job_id: str) -> Job:
+        self._read_other_processes()
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
@@ -229,7 +282,9 @@ class JobManager:
         return job
 
     def list(self, status: str | None = None, job_type: str | None = None, limit: int | None = None) -> list[Job]:
+        self._read_other_processes()
         with self._lock:
+            self._trim_history()
             jobs = list(self._jobs.values())
         if status:
             wanted = set(status.split(","))
@@ -249,11 +304,13 @@ class JobManager:
     def cancel(self, job_id: str) -> Job:
         job = self.get(job_id)
         if job.is_terminal:
-            raise JobError(f"Job is already {job.status}", details={"status": job.status})
-        job._cancel_event.set()
+            raise ConflictError(f"Job is already {job.status}", details={"status": job.status})
+        if job.worker != self.worker_id:
+            raise ConflictError("Another server process runs this job, and only that one can cancel it. Try again.")
         job.update(cancel_requested=True)
+        job._cancel_event.set()
         if job.status == PENDING and job._future is not None and job._future.cancel():
-            job.update(status=CANCELLED, finished_at=time.time())
+            self._stopped(job)
         self._persist(job, force=True)
         logger.info("Cancellation requested for job %s", job.id)
         return job
@@ -261,7 +318,7 @@ class JobManager:
     def remove(self, job_id: str) -> None:
         job = self.get(job_id)
         if not job.is_terminal:
-            raise JobError("Cannot remove a job that is still running; cancel it first")
+            raise ConflictError("This job is still running. Cancel it first.")
         with self._lock:
             self._jobs.pop(job_id, None)
         self._delete_file(job_id)
@@ -270,17 +327,26 @@ class JobManager:
         """Persist progress (throttled). Runners call this after updating counters."""
         self._persist(job, force=False)
 
+    def take_unfinished(self) -> list[Job]:  # type: ignore[valid-type]
+        """The jobs a previous process didn't finish, oldest first. Returns them once."""
+        with self._lock:
+            jobs, self._unfinished = self._unfinished, []
+        return sorted(jobs, key=lambda j: j.created_at)
+
     def shutdown(self, wait: bool = False) -> None:
         self._closed = True
         with self._lock:
-            active = [j for j in self._jobs.values() if not j.is_terminal]
+            active = [j for j in self._jobs.values() if not j.is_terminal and j.worker == self.worker_id]
         for job in active:
             job._cancel_event.set()
         self._executor.shutdown(wait=wait, cancel_futures=True)
         for job in active:
             if job.status == PENDING:
-                job.update(status=CANCELLED, finished_at=time.time())
+                self._stopped(job)
                 self._persist(job, force=True)
+        if wait and self._worker_lock is not None:
+            self._worker_lock.release()
+            self._remove_file(self._worker_lock.path)
 
     # ------------------------------------------------------------------ history / persistence
     def _trim_history(self) -> None:
@@ -289,6 +355,10 @@ class JobManager:
         for job in finished[: max(excess, 0)]:
             self._jobs.pop(job.id, None)
             self._delete_file(job.id)
+
+    def _lock_path(self, worker: str) -> str:
+        assert self.persist_dir
+        return os.path.join(self.persist_dir, f"{worker}.lock")
 
     def _file_for(self, job_id: str) -> str | None:
         return os.path.join(self.persist_dir, f"{job_id}.json") if self.persist_dir else None
@@ -300,45 +370,100 @@ class JobManager:
         now = time.time()
         if not force and now - self._last_persist.get(job.id, 0.0) < 2.0:
             return
-        self._last_persist[job.id] = now
-        tmp = path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(job.to_dict(), fh, ensure_ascii=False, default=str)
-            os.replace(tmp, path)
-        except OSError as exc:
-            logger.warning("Could not persist job %s: %s", job.id, exc)
+        with self._lock:
+            if job.id not in self._jobs:
+                return  # deleted in the meantime, and writing it would bring it back
+            self._last_persist[job.id] = now
+            record = {**job.to_dict(), "resume": job.resume, "worker": job.worker, "attempts": job.attempts}
+            try:
+                write_atomic(path, json.dumps(record, ensure_ascii=False, default=str))
+            except OSError as exc:
+                logger.warning("Could not persist job %s: %s", job.id, exc)
 
     def _delete_file(self, job_id: str) -> None:
         path = self._file_for(job_id)
-        if path and os.path.exists(path):
-            try:
-                os.remove(path)
-            except OSError:  # pragma: no cover
-                pass
+        if path:
+            self._remove_file(path)
         self._last_persist.pop(job_id, None)
+
+    @staticmethod
+    def _remove_file(path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _read_file(self, name: str) -> Job | None:
+        assert self.persist_dir
+        try:
+            with open(os.path.join(self.persist_dir, name), encoding="utf-8") as fh:
+                data = json.load(fh)
+            return Job.from_dict(data) if isinstance(data, dict) else None
+        except (OSError, ValueError) as exc:
+            logger.warning("Ignoring unreadable job file %s: %s", name, exc)
+            return None
 
     def _load_history(self) -> None:
         assert self.persist_dir
         loaded = 0
+        dead: dict[str, ProcessLock | None] = {"": None}  # processes that are gone; we hold their locks while we take over
+        alive: set[str] = set()
         for name in os.listdir(self.persist_dir):
             if not name.endswith(".json"):
                 continue
-            path = os.path.join(self.persist_dir, name)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    job = Job.from_dict(json.load(fh))
-            except (OSError, ValueError) as exc:
-                logger.warning("Ignoring unreadable job file %s: %s", name, exc)
+            job = self._read_file(name)
+            if job is None:
                 continue
-            if job.status in (PENDING, RUNNING):
-                job.status = INTERRUPTED
-                job.error = "The server restarted before this job finished. Files already indexed were kept; re-run to index the rest."
-                job.finished_at = job.finished_at or time.time()
-                self._persist(job, force=True)
             self._jobs[job.id] = job
+            if job.status in (PENDING, RUNNING) or (job.status == INTERRUPTED and job.resume):
+                if job.worker not in dead and job.worker not in alive:
+                    lock = ProcessLock(self._lock_path(job.worker))
+                    if not os.path.exists(lock.path):
+                        dead[job.worker] = None
+                    elif lock.acquire():
+                        dead[job.worker] = lock
+                    else:
+                        alive.add(job.worker)
+                if job.worker in dead:
+                    if job.status != INTERRUPTED:
+                        job.error = "The server stopped before this job finished. Files already indexed were kept."
+                    job.status = INTERRUPTED
+                    job.finished_at = job.finished_at or time.time()
+                    job.worker = self.worker_id
+                    self._unfinished.append(job)
+                    self._persist(job, force=True)
             loaded += 1
+        for held in dead.values():
+            if held is not None:
+                held.release()
+                self._remove_file(held.path)
         with self._lock:
             self._trim_history()
         if loaded:
             logger.info("Loaded %d job records from %s", loaded, self.persist_dir)
+
+    def _read_other_processes(self) -> None:
+        """Pick up what other server processes wrote since the last look. At most once a second."""
+        now = time.time()
+        if not self.persist_dir or now - self._last_scan < 1.0:
+            return
+        self._last_scan = now
+        try:
+            files = {entry.name: entry.stat().st_mtime for entry in os.scandir(self.persist_dir) if entry.name.endswith(".json")}
+        except OSError:
+            return
+        for name, changed in files.items():
+            with self._lock:
+                known = self._jobs.get(name[:-5])
+            if (known is not None and known.worker == self.worker_id) or self._seen_files.get(name) == changed:
+                continue
+            job = self._read_file(name)
+            if job is not None and job.worker != self.worker_id:
+                with self._lock:
+                    self._jobs[job.id] = job
+            self._seen_files[name] = changed
+        with self._lock:
+            for job in list(self._jobs.values()):
+                if job.worker != self.worker_id and f"{job.id}.json" not in files:
+                    del self._jobs[job.id]
+        self._seen_files = {name: changed for name, changed in self._seen_files.items() if name in files}

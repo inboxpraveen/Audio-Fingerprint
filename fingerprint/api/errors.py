@@ -32,6 +32,7 @@ _HTTP_CODES = {
     429: "too_many_requests",
     500: "internal_error",
     503: "service_unavailable",
+    507: "insufficient_storage",
 }
 
 
@@ -54,7 +55,10 @@ def register_error_handlers(app: Flask) -> None:
             logger.error("%s: %s", exc.code, exc.message, exc_info=exc.http_status >= 500 and exc.code == "internal_error")
         else:
             logger.info("%s: %s", exc.code, exc.message)
-        return error_response(exc.message, exc.http_status, exc.code, exc.details)
+        response = error_response(exc.message, exc.http_status, exc.code, exc.details)
+        if exc.http_status in (429, 503):
+            response.headers["Retry-After"] = "5"
+        return response
 
     @app.errorhandler(HTTPException)
     def _handle_http(exc: HTTPException):
@@ -72,8 +76,6 @@ def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(Exception)
     def _handle_unexpected(exc: Exception):  # pragma: no cover, the broken-storage tests go through here
         logger.exception("Unhandled error while processing request")
-        if app.config.get("PROPAGATE_EXCEPTIONS"):
-            raise exc
         return error_response(
             "An unexpected error occurred. The request id below identifies it in the server logs.",
             500,

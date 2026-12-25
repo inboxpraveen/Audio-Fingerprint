@@ -78,7 +78,7 @@ class ForbiddenError(AudioFPError):
 
 
 class ConflictError(AudioFPError):
-    """The request conflicts with existing state (e.g. duplicate track)."""
+    """The request makes no sense in the current state, such as deleting a job that is running."""
 
     code = "conflict"
     http_status = 409
@@ -137,6 +137,13 @@ class MatchingError(AudioFPError):
 
     code = "matching_error"
     http_status = 500
+
+
+class BusyError(AudioFPError):
+    """The server is at its limit right now. The same request may work a few seconds later."""
+
+    code = "server_busy"
+    http_status = 503
 
 
 class JobError(AudioFPError):

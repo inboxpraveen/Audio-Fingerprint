@@ -1,13 +1,11 @@
 ---
 name: Feature request
-about: Suggest an improvement or a new capability
+about: Something AudioFP should be able to do
 labels: enhancement
 ---
 
-**Problem you are trying to solve**
+**What are you trying to do?**
 
-**Proposed solution**
+**What would help?**
 
-**Alternatives considered**
-
-**Would you be willing to open a pull request?** yes / no
+**How do you get by today?**

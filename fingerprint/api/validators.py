@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -12,6 +13,7 @@ from .. import formats
 from ..utils.exceptions import ValidationError
 
 MAX_PER_PAGE = 200
+MAX_INT = 2**31 - 1  # page * per_page still fits the 64-bit integers of the databases
 MAX_JSON_BODY_BYTES = 1024 * 1024  # JSON endpoints never need more than this; uploads use multipart
 
 
@@ -32,12 +34,15 @@ def parse_int(source: Mapping[str, Any], key: str, default: int | None = None, *
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+        if isinstance(raw, bool) or (isinstance(raw, float) and raw != value):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
         raise ValidationError(f"'{key}' must be an integer", details={"field": key, "value": raw}) from None
     if minimum is not None and value < minimum:
         raise ValidationError(f"'{key}' must be >= {minimum}", details={"field": key, "value": value})
-    if maximum is not None and value > maximum:
-        raise ValidationError(f"'{key}' must be <= {maximum}", details={"field": key, "value": value})
+    maximum = MAX_INT if maximum is None else maximum
+    if value > maximum:
+        raise ValidationError(f"'{key}' must be <= {maximum}", details={"field": key})
     return value
 
 
@@ -51,6 +56,8 @@ def parse_float(
         value = float(raw)
     except (TypeError, ValueError):
         raise ValidationError(f"'{key}' must be a number", details={"field": key, "value": raw}) from None
+    if not math.isfinite(value):  # nan passes every comparison below, and neither value is valid JSON
+        raise ValidationError(f"'{key}' must be a finite number", details={"field": key, "value": str(raw)})
     if minimum is not None and value < minimum:
         raise ValidationError(f"'{key}' must be >= {minimum}", details={"field": key, "value": value})
     if maximum is not None and value > maximum:
@@ -122,4 +129,6 @@ def clean_directory_path(raw: Any) -> str:
     """Normalise a directory path without touching the filesystem (existence is checked after authorisation)."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValidationError("'directory_path' is required", details={"field": "directory_path"})
+    if "\0" in raw:
+        raise ValidationError("'directory_path' is not a valid path", details={"field": "directory_path"})
     return os.path.abspath(os.path.expanduser(raw.strip()))
